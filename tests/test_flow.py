@@ -100,7 +100,10 @@ class Workflow(unittest.TestCase):
             self.assertEqual(set(request), {"round", "attempt", "objective", "delivery", "accepted_findings",
                                             "recheck_ids", "changed_files", "mode"})
             self.assertEqual(request["objective"], self.task["requirement"])
-            self.assertEqual({f.name for f in delivery.iterdir()}, {"project", "candidate.patch", "incremental.patch"})
+            self.assertEqual({f.name for f in delivery.iterdir()},
+                             {"project", "candidate.patch", "incremental.patch", "acceptance"})
+            self.assertEqual({f.name for f in (delivery / "acceptance").iterdir()},
+                             {"plan.json", "scripts", "configs"})
             self.assertEqual({f.name for f in (root / "inbox").iterdir()}, {"request.json", "delivery"})
             self.reviews.append(request)
             write(root / "memory/private.md", "reviewer private note")
@@ -152,6 +155,38 @@ class Workflow(unittest.TestCase):
 
     def decide(self, report):
         return decide()
+
+    def test_resumed_review_sees_frozen_tests_and_acceptance_without_developer_context(self):
+        develop = self.develop
+        test = "workspace/project/tests/test_value.py"
+        config = "acceptance/configs/cpu/limits.json"
+        script = "acceptance/scripts/check.py"
+
+        def prepare(root, request):
+            write(root / test, "def test_value(): assert 1 == 1")
+            write(root / config, '{"limit": 1}')
+            return dict(develop(root, request), report="developer-private-summary")
+
+        self.develop = prepare
+        with patch.object(self, "inspect", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.start()
+        self.assertEqual(read(self.state)["stage"], "review")
+        frozen = self.out / "deliveries/round-001"
+        self.assertEqual(read(frozen / "development.json")["report"], "developer-private-summary")
+        # A new file outside the defined inputs must not silently widen Reviewer access.
+        write(frozen / "acceptance/private.md", "developer-private-summary")
+        for name in (test, script, config, "acceptance/plan.json"):
+            write(self.out / "agents/developer" / name, "live-workspace")
+        self.assertEqual(flow.resume(self.out, self.ask, 1), 0)
+        inbox = self.out / "agents/reviewer/inbox"
+        for name in ("project/tests/test_value.py", script, config, "acceptance/plan.json"):
+            self.assertEqual((inbox / "delivery" / name).read_bytes(), (frozen / name).read_bytes())
+        self.assertEqual(read(inbox / "delivery" / config), {"limit": 1})
+        for path in inbox.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"developer-private-summary", path.read_bytes())
+        self.assertFalse(self.marker.exists())
 
     def test_no_findings_still_requires_leader_and_never_executes_developer_scripts(self):
         self.start()

@@ -21,7 +21,7 @@ POLICY = {
     "analyze": "固定一组稳定产品需求，sources 一律为空数组。只输出文字需求和验收条件，缺陷与执行步骤单独追踪。",
     "design": "只设计，不改文件。给出实现方式、公共接口与数据传播路径、不支持范围及可复现实验。"
               "复审时根据 work.triggers 重新评估技术路线，不逐个打补丁。",
-    "design_review": "只检视 proposal 和原始目标，找出风险、最小可复现反例、建议的支持范围和影响路径。",
+    "design_review": "对照原始目标和正式验收条件检视 proposal，找出风险、最小可复现反例、建议的支持范围和影响路径。",
     "plan": "裁决方案。guidance 指定技术路线、风险、验收和回退策略。public_paths 是相对仓库的共享路径 glob。"
             "不缩减原始目标。仅外部依赖缺失可 pause，其余策略都应给出可立即执行的方案。",
     "develop": """按 work 中的缺陷、复现规格和裁决开发。修复模式聚焦局部，先复现再修复。
@@ -36,11 +36,14 @@ POLICY = {
 仅提交 status 与简短 report，说明修改和剩余限制。全部通过才可 passed，真正阻塞用 blocked 说明证据及下一步。""",
     "triage": "裁决阻塞，保留固定产品要求。只用 summary 和 blockers 指明修复方向，constraints 仅列新增约束。"
               "有可执行工作就 continue，仅全部依赖外部资源或信息时 pause。",
-    "review": """独立检视项目与代码。full、final 都要完整检查累计补丁。
+    "review": """对照 public/objective.json 和 public/requirements_registry.json 的正式验收条件独立检视。
+先检查项目源码、项目测试和补丁并构造反例，再审查 inbox/delivery/acceptance/ 下的 plan.json、scripts/、configs/。
+核对需求覆盖、断言、阈值、对照组和测试参数。验收缺口也写入 findings，指出对应需求、路径和反例。
+full、final 都要完整检查累计补丁与验收方法。
 incremental 重点检查 incremental.patch、changed_files 和受影响调用链，可主动扩大范围。
 逐条复核 recheck_ids，给出证据和是否已解决。若影响扩展到共享接口或新路径，标记 scope_changed。
 每项新发现标注 severity、blocking、origin、稳定的 root_cause（同类缺陷沿用标识）和可执行的最小复现规格。
-静默错误必须阻塞。不要索取或读取开发者验收材料。""",
+静默错误必须阻塞。只读检视验收材料，不运行交付脚本，不索取开发对话、报告、自测结论或原始日志。""",
     "decide": """对所有产品要求逐项独立核查，含历史回归。检查实际代码、计划断言、当前日志和输入控制。
 给每条新意见 decisions 指定 action、关联 requirement_ids、reason（含修复方案），非合并用 merge_into="-"。
 merge 只能指向同根因的开放编号。P0、P1 和阻塞项不可 defer，reject 需给出反证。
@@ -140,9 +143,12 @@ def _mounts(root, call, assets, npu):
     mount(call, "/call", True)
     mount(root, "/work")
     if role == "reviewer":
-        # Only expose the baseline. The original objective is in the review request.
+        # Bind only the review inputs, never resources.json or the entire public directory.
         (root / "public/baseline").mkdir(exist_ok=True)
         mount(out / "public/baseline", "/work/public/baseline")
+        for name in ("objective.json", "requirements_registry.json"):
+            (root / "public" / name).touch(exist_ok=True)
+            mount(out / "public" / name, "/work/public/" + name)
     else:
         mount(out / "public", "/work/public")
     for name in ["memory", "outbox"]:

@@ -202,6 +202,7 @@ class Integration(unittest.TestCase):
             return dict(approach="minimal", interfaces=["value"], unsupported=[], tests=["unit"])
         if stage == "design_review":
             self.assertNotIn("work", req)
+            self.assertFalse((root / "inbox/delivery").exists())
             return dict(risks=[], counterexamples=["reorder"], recommendation="proceed")
         if stage == "plan":
             return dict(strategy="proceed", guidance="check order", public_paths=[])
@@ -222,7 +223,12 @@ class Integration(unittest.TestCase):
         if stage == "review":
             self.modes.append(req["mode"])
             self.assertNotIn("developer-only", json.dumps(req))
-            self.assertEqual({p.name for p in delivery.iterdir()}, {"project", "candidate.patch", "incremental.patch"})
+            self.assertEqual({p.name for p in delivery.iterdir()},
+                             {"project", "candidate.patch", "incremental.patch", "acceptance"})
+            self.assertTrue((delivery / "acceptance/scripts/check.py").is_file())
+            self.assertTrue((delivery / "acceptance/configs").is_dir())
+            spec = flow.load(delivery / "acceptance/plan.json")["checks"][0]
+            self.assertEqual(spec["assertions"], [{"requirement": "R", "line": "ok"}])
             if req["mode"] == "incremental":
                 self.assertIn("-1", (delivery / "incremental.patch").read_text())
             return review(self.found, req["recheck_ids"])
@@ -272,6 +278,13 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.calls, ["analyze"])
         self.assertEqual(flow.load(self.state)["status"], "budget_limit")
         self.assertFalse((self.out / "final").exists())
+
+    def test_returning_to_design_review_drops_the_old_candidate(self):
+        self.assertEqual(self.start(public_paths=["value"]), 1)
+        self.assertEqual(flow.load(self.state)["stage"], "design")
+        self.assertTrue((self.out / "agents/reviewer/inbox/delivery/acceptance").is_dir())
+        self.assertEqual(flow.resume(self.out, self.ask, 2), 0)
+        self.assertIn("design_review", self.calls)
 
     def test_triage_keeps_existing_requirements(self):
         original = self.ask

@@ -28,7 +28,7 @@ description: RSI 开发角色专用。按任务书开发、自测和返工。训
 
 ## 交付与阻塞裁决
 
-只有最终代码的全部条件均有通过证据，才返回 `status: "passed"` 送审。仅返回 `status` 和简短 `report`。控制器从 `experiments/round-NNN/attempt-NNN/` 的结果和日志生成逐项记录与自测报告。将本任务专用的验收脚本、配置、实测证据和自测报告留在指定交付位置供 Leader 核查，勿夹带进送给 Reviewer 的项目代码。项目自身的测试仍在项目内维护。
+只有最终代码的全部条件均有通过证据，才返回 `status: "passed"` 送审。仅返回 `status` 和简短 `report`。Reviewer 会读取项目源码、项目测试和 `acceptance/` 下的计划、脚本与配置。开发笔记留在 `memory/`，日志和结果留在 `experiments/round-NNN/attempt-NNN/`，不要夹入上述交付材料。控制器据此生成逐项记录与自测报告供 Leader 核查。
 
 遇到困难先自主排查和修复。若部分实测依赖外部条件，先完成不依赖它的代码、配置、测试与验证，明确哪些结论仍需实测。确实需要裁决时，返回 `status: "blocked"` 向 Leader 请求裁决。保留部分交付、失败现场和原始证据，不自行终止任务或宣告暂停。在 `report` 中分开说明以下内容。
 

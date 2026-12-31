@@ -124,6 +124,14 @@ def export_tree(repo, target):
     git(repo, "checkout-index", "--all", "--prefix=" + target.as_posix() + "/")
 
 
+def copy_acceptance(source, target, *, include_plan=True):
+    """Copy the test definition only. Reports and run evidence stay separate."""
+    for sub in ("scripts", "configs"):
+        shutil.copytree(source / sub, target / sub)
+    if include_plan:
+        shutil.copyfile(source / "plan.json", target / "plan.json")
+
+
 def snapshot(dev, folder, state, request, answer):
     base = state["base"]
     number = folder.name
@@ -152,11 +160,9 @@ def snapshot(dev, folder, state, request, answer):
         paths = git(repo, *opts, "--name-only", "-z", previous, "--")
         convergence.set_scope(state, [os.fsdecode(p) for p in paths.split(b"\0") if p])
         state["tree"] = git(repo, "write-tree").decode().strip()
-    for sub in ("scripts", "configs"):
-        shutil.copytree(dev / "acceptance" / sub, folder / "acceptance" / sub)
+    copy_acceptance(dev / "acceptance", folder / "acceptance", include_plan=passed)
     if passed:
         attempt = verification.output_dir(dev, request)
-        shutil.copyfile(dev / "acceptance/plan.json", folder / "acceptance/plan.json")
         shutil.copytree(attempt, folder / "evidence" / attempt.name)
         verification.report(folder, request, answer)
     else:
@@ -390,6 +396,10 @@ def resume(out, ask, rounds):
                 return 0
             root = out / "agents" / ROLES[stage]
             inbox = root / "inbox"
+            delivery = inbox / "delivery"
+            # Design reviews must not inherit the previous candidate's files.
+            if stage in ("design_review", "review", "triage", "decide") and delivery.exists():
+                shutil.rmtree(delivery)
             request = dict(round=n, objective=objective)
             if stage == "develop":
                 prepare_revision(out, folder)
@@ -405,16 +415,14 @@ def resume(out, ask, rounds):
                         folder.rename(archive)
                     folder = archive
                     request["development"] = load(folder / "development.json")
-                delivery = inbox / "delivery"
-                if delivery.exists():
-                    shutil.rmtree(delivery)
                 request["delivery"] = "inbox/delivery/"
                 if stage == "review":
-                    # requirements.json can include the entire previous Developer report.
+                    # Use the frozen candidate. requirements.json contains prior development context.
                     delivery.mkdir()
                     shutil.copytree(folder / "project", delivery / "project")
                     shutil.copyfile(folder / "candidate.patch", delivery / "candidate.patch")
                     shutil.copyfile(folder / "incremental.patch", delivery / "incremental.patch")
+                    copy_acceptance(folder / "acceptance", delivery / "acceptance")
                 else:
                     shutil.copytree(folder, delivery)
                     request.update(requirements=state["requirements"], constraints=state["constraints"],

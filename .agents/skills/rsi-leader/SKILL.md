@@ -40,7 +40,7 @@ Developer 报告 `blocked` 时，先读取 `inbox/delivery/` 中的 `requirement
 
 ## 验收检视与代码意见裁决（`decide`）
 
-本次调用内完成两项工作。Reviewer 只检视代码。即使 Developer 全部自测通过、Reviewer 没有意见，也必须独立核查验收。
+本次调用内完成两项工作。Reviewer 独立检视实现和验收方法。将验收缺口与代码问题一起裁决。即使 Developer 全部自测通过、Reviewer 没有意见，也必须独立核查验收及原始实测证据。
 
 ### 先填写 `acceptance_review`
 

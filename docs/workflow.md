@@ -10,7 +10,7 @@
 | `design → design_review → plan` | 可选的首轮方案检视或返工时触发的方案复审 | Developer 提交路线，Reviewer 找出风险和反例，Leader 确定方案、共享路径和回退策略 |
 | `develop` · Developer | 本轮任务、历史回归项、累计约束、上次结果及持续保留的项目副本 | 代码、验收计划与脚本、配置、实测证据和简报。全部自测通过后送审，有未解阻塞时用 `blocked` 请求 Leader 裁决 |
 | `triage` · Leader（仅阻塞时） | 原始目标、部分交付快照及阻塞依据 | 将仍可推进的工作发回 Developer，或明确所需外部条件后暂停。尝试次数耗尽时转入下一轮方案复审 |
-| `review` · Reviewer | 原始目标、基线、候选项目、增量和累计补丁、历轮已采纳代码意见 | 独立检视代码及项目自身测试，报告触发条件、位置、依据、影响和建议。零意见也交回 Leader |
+| `review` · Reviewer | 原始目标、正式验收条件、基线、候选项目、补丁、验收计划、脚本、配置与历史问题 | 独立检视实现、项目测试和验收方法，报告触发条件、位置、依据、影响和建议。零意见也交回 Leader |
 | `decide` · Leader | 原始目标、全部有效需求、完整交付快照和代码意见 | 独立检视验收，逐条裁决代码意见，决定局部修复、完整返工、方案复审或交付 |
 
 首次分析固定产品要求。开发后执行 `review → decide`。局部修复在本轮增加 `attempt`，保留原候选，Reviewer 可重点检视增量。增量复核通过后还要在同一候选上进行完整终审。每次返工都复验产品要求。重复根因、未减少的阻塞和共享接口变化等风险会触发方案复审。
@@ -23,7 +23,9 @@ Python 控制器负责角色调度、隔离、保存状态、检查交付格式�
 
 初审和复审都会加载 [Reviewer](../.agents/skills/rsi-reviewer/SKILL.md) 内置的 [independent-code-review](../.agents/skills/rsi-reviewer/independent-code-review/SKILL.md)。Reviewer 从 `inbox/request.json` 读取原始目标，比较基线、候选项目和累计补丁，寻找高风险路径和反例。Reviewer 逐条复核 `recheck_ids`，在 `rechecks` 中给出结论与依据。新发现通过 `findings` 报告根因、影响和触发方式。
 
-控制器按白名单准备 Reviewer 快照，不传递 Developer 报告、自测结论、验收脚本、配置、实测证据或包含上轮报告的任务书。项目自身的源码和测试仍完整保留。
+Reviewer 先根据原始目标、正式验收条件和源码推导反例，再只读检查本次候选的 `acceptance/plan.json`、`acceptance/scripts/` 和 `acceptance/configs/`。检查脚本能否捕获错误结果、断言和阈值是否合理、测试参数与对照组是否符合要求。验收缺口与代码问题一起写入 `findings`，由 Leader 裁决。完整审查、增量复查和终审均使用当次已冻结的交付快照。
+
+控制器不会将包含开发上下文的 `requirements.json`、`development.json`、`evidence/`、开发笔记或会话交给 Reviewer。验收脚本和配置目录会完整复制，开发笔记、运行日志和结论应分别保存在私有记忆与实验目录中。回到方案复审时会清除上一份候选快照。
 
 部署时请完整复制 `.agents/skills/rsi-reviewer/` 及其子目录。控制器将主规则写入 Reviewer 的指令，并在其只读技能目录中提供专题资料和工具。无需在容器内全局安装该技能，Leader 和 Developer 不会收到它。
 
@@ -50,12 +52,12 @@ Developer 先自行排查、修复并重测。源码缺少必要能力或拒绝�
 
 | 路径 | 可见性与用途 |
 | --- | --- |
-| `public/` | 三方只读无 Git 元数据的 `baseline/`。仅 Leader 和 Developer 另可读 `objective.json`、`requirements_registry.json` 和 `resources.json` |
+| `public/` | 三方只读无 Git 元数据的 `baseline/`、原始目标 `objective.json` 和正式验收条件 `requirements_registry.json`。仅 Leader 和 Developer 可读 `resources.json` |
 | `inbox/request.json` | 当前角色只读，控制器为每次调用写入 |
-| `inbox/delivery/` | Reviewer 只读 `project/`、`candidate.patch` 与 `incremental.patch`。Leader 在 `triage` 读取部分交付快照，在 `decide` 读取完整交付快照及 `review.json` |
+| `inbox/delivery/` | Reviewer 只读 `project/`（含项目测试）、`candidate.patch`、`incremental.patch`、`acceptance/plan.json`、`acceptance/scripts/` 和 `acceptance/configs/`。Leader 在 `triage` 读取部分交付快照，在 `decide` 读取完整交付快照及 `review.json` |
 | `memory/`、`outbox/` | 各自私有可写。角色可保存笔记，控制器将角色的结构化回复存入对应 `outbox/` |
 | `workspace/project/` | 仅 Developer 可修改项目文件，`.git` 只读。其他角色通过快照检视 |
-| `acceptance/`、`experiments/round-NNN/attempt-NNN/` | Developer 通过只读的 `/verify.py` 验证计划，写入脚本、配置和本次证据。交付后仅 Leader 可读对应快照 |
+| `acceptance/`、`experiments/round-NNN/attempt-NNN/` | 仅 Developer 可访问这些工作目录。送审时控制器复制验收计划、脚本和配置供 Reviewer 和 Leader 检视，实测证据只交给 Leader |
 | `/resources`、`/work/jobs/` | 配置资产时仅 Developer 可读资产，Ascend 模式下还可读本次运行的训练作业 |
 
 角色之间不共享私有笔记、会话和正在修改的工作区。控制器的运行目录包含日志、会话和项目副本，请限制访问，避免向外分发整个目录。Codex CLI 使用启动用户的登录信息，角色隔离不提供独立的登录身份。训练环境为兼容 Ascend 驱动保留容器内的 root 身份，使用独立挂载、进程、IPC 和网络命名空间并限制系统调用。建议仅在受控环境中运行可信项目，避免挂载无关数据或凭据。

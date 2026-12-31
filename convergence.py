@@ -50,7 +50,7 @@ def review_request(state):
     mode = state["mode"]
     history = [f for f in state["findings"] if f["status"] in ("open", "verified", "deferred")
                and (mode != "incremental" or f["status"] == "open")]
-    # Reviewer only sees code-level data. Never include Leader/Developer evidence or reasons.
+    # Only pass finding details needed for rechecks, not the private handoff or verdict.
     return dict(mode=mode, changed_files=state["changed_files"],
                 accepted_findings=[{k: f[k] for k in ("id", "issue", "location", "root_cause",
                                                      "reproducer", "severity", "status")} for f in history],
