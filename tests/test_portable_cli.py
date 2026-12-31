@@ -92,7 +92,8 @@ class PortableCLI(unittest.TestCase):
                  patch("doctor.check", return_value=[]), patch("agents._mounts", side_effect=command):
                 return rsi.main()
 
-        self.assertEqual(run(task, "--config", config, "--repo", repo, "--runs", runs, "--rounds", 1), 1)
+        self.assertEqual(run(task, "--backend", "local", "--config", config,
+                             "--repo", repo, "--runs", runs, "--rounds", 1), 1)
         out, = runs.glob("rsi-*")
         state = out / "controller/state.json"
         self.assertEqual(flow.load(state)["status"], "round_limit")

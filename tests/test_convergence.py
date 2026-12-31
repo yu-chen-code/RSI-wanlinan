@@ -120,7 +120,7 @@ class Decisions(unittest.TestCase):
         def args(*argv):
             with patch.object(sys, "argv", ["rsi.py", *argv]):
                 return rsi.arguments()
-        opts = rsi.runtime_options(args("task.json", "--design-review", "--max-attempts", "2",
+        opts = rsi.runtime_options(args("task.json", "--backend", "local", "--design-review", "--max-attempts", "2",
                                         "--public-path", "src/*", "--reset-every", "3", "--budget-minutes", "5"))
         cfg = opts["policy"]
         self.assertTrue(cfg["design_review"])
@@ -130,7 +130,7 @@ class Decisions(unittest.TestCase):
         for extra in [["--max-attempts", "3"], ["--budget-minutes", "1"]]:
             with self.assertRaises(ValueError):
                 rsi.runtime_options(args("--resume", "x", *extra), opts)
-        self.assertEqual(rsi.runtime_options(args("task.json"))["policy"], convergence.DEFAULTS)
+        self.assertEqual(rsi.runtime_options(args("task.json", "--backend", "local"))["policy"], convergence.DEFAULTS)
 
     def test_accepted_history_must_be_rechecked_and_can_reopen(self):
         state = init()

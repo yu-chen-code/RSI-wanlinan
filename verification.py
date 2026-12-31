@@ -12,6 +12,7 @@ import operator
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -321,6 +322,10 @@ def report(folder, request, answer):
     evidence = output_dir(folder, request).name
     results = read(folder / "evidence" / evidence / "results.json")
     lines = ["# 验收记录", ""]
+    if results.get("backend") == "ssh":
+        lines.extend(["执行环境为 SSH 远端，远端输入版本 " + results["remote_revision"], ""])
+        if results.get("requested_device"):
+            lines.extend(["要求使用 " + results["requested_device"] + "，实际设备以各检查的日志为准。", ""])
     if answer.get("report"):
         lines.extend([answer["report"], ""])
     lines.extend(["版本 " + results["revision"], "",
@@ -333,13 +338,56 @@ def report(folder, request, answer):
     (folder / "evidence/self-test.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def submit(root, jobs, only):
+    """Ask the running controller to submit this plan, without exposing SSH credentials."""
+    request = read(root / "inbox/request.json")
+    active = {r["id"] for r in request["requirements"]} | set(request["regression_requirements"])
+    checks = validate_plan(root, active)
+    require(1 <= jobs <= 16 and set(only) <= checks.keys(), "Unknown check or invalid job count")
+    channel = root / "channel"
+    session = read(channel / "active.json")
+    token = session["token"]
+    require(re.fullmatch("[0-9a-f]{32}", token), "Invalid controller session")
+    path = channel / (token + "-" + uuid4().hex + ".request")
+    write(path, dict(jobs=jobs, only=only))
+    deadline = time.monotonic() + session["timeout"]
+    reply = path.with_suffix(".reply")
+    while not reply.exists():
+        require(time.monotonic() < deadline and (channel / "active.json").is_file(),
+                "Remote verification controller stopped or timed out")
+        time.sleep(0.1)
+    result = read(reply)
+    reply.unlink()
+    with (root / "experiments/metrics.jsonl").open("a", encoding="utf-8") as stream:
+        print(json.dumps(result["timing"]), file=stream)
+    if "error" in result:
+        raise ValueError(result["error"])
+    target = output_dir(root, request)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        archive = root / "experiments/previous"
+        archive.mkdir(exist_ok=True)
+        target.rename(archive / uuid4().hex)
+    shutil.move(path.with_suffix(".out"), target)
+    for key, row in read(target / "results.json")["checks"].items():
+        print("ssh", key, "passed" if row["passed"] else "FAILED", row.get("seconds", "-"),
+              row.get("skipped", ""), target / (key + ".log"))
+    return 0 if result["ok"] else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--local", action="store_true", help="local debugging only on SSH runs")
     args = parser.parse_args()
     try:
+        resources = Path("public/resources.json")
+        if not args.local and resources.is_file() and read(resources).get("backend") == "ssh":
+            if args.resume:
+                print("SSH runs always start fresh. Remote inputs and environment can change.")
+            return submit(Path.cwd(), args.jobs, args.only or [])
         return run(Path.cwd(), args.jobs, args.only, args.resume)
     except (ValueError, KeyError, OSError, TypeError) as exc:
         parser.error(str(exc))

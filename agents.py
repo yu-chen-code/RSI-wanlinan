@@ -1,4 +1,5 @@
 """Codex role transport. The controller passes files and never runs a task test."""
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -9,8 +10,10 @@ import sys
 from uuid import UUID, uuid4
 
 from flow import load, save
+import doctor
 import metrics
 import recovery
+import remote
 import settings
 
 
@@ -115,7 +118,7 @@ def system_paths():
     return [p for p in dict.fromkeys(paths) if p and Path(p).exists() and not p.startswith("/usr/")]
 
 
-def _mounts(root, call, assets, npu):
+def _mounts(root, call, assets, npu, *, ssh=False):
     cli = Path(shutil.which("codex") or "codex").resolve(strict=True)
     resources = cli.parent.parent / "codex-resources"
     bwrap = shutil.which("bwrap") or str(resources / "bwrap")
@@ -165,16 +168,32 @@ def _mounts(root, call, assets, npu):
             mount(assets, "/resources")
         if npu:
             mount(HERE / "npu.py", "/npu.py")
-            mount(call / "channel", "/work/channel", True)
             mount(out / "controller/jobs", "/work/jobs")
+        if npu or ssh:
+            mount(call / "channel", "/work/channel", True)
     if os.geteuid() == 0:
         args.extend(["--unshare-user", "--uid", "1000", "--gid", "1000"])
     return [*args, "--chdir", "/work", "--", "/tools/bin/codex"]
 
 
+def _windows_inputs(root):
+    """Give native CLI sessions their own inputs. Never copy the controller or other roles."""
+    public = root.parents[1] / "public"
+    target = root / "public"
+    if not (target / "baseline").exists():
+        shutil.copytree(public / "baseline", target / "baseline")
+    for name in ("objective.json", "requirements_registry.json", "resources.json"):
+        if name != "resources.json" or root.name != "reviewer":
+            shutil.copyfile(public / name, target / name)
+    if root.name == "developer":
+        shutil.copyfile(HERE / "verification.py", root / "verify.py")
+
+
 class Codex:
-    def __init__(self, timeout, assets=None, npu=False, *, roles=None, retries=2, retry_delay=5):
+    def __init__(self, timeout, assets=None, npu=False, *, roles=None, retries=2, retry_delay=5,
+                 remote=None, windows=False):
         self.timeout, self.assets, self.npu = timeout, assets, npu
+        self.remote, self.windows = remote, windows
         self.roles = settings.models({"roles": roles} if roles is not None else {})
         self.retries, self.retry_delay = retries, retry_delay
 
@@ -202,7 +221,21 @@ class Codex:
         (call / "channel").mkdir()
         instructions = _role_instructions(root)
         npu = role == "developer" and self.npu
+        ssh = self.remote and stage == "develop"
         instructions += "\n" + POLICY[stage] + ("\n" + TOOL if npu else "")
+        if self.remote and role != "reviewer":
+            device = self.remote.get("device", "按原始需求确定")
+            instructions += ("\n本任务本地开发、SSH 远端验收，设备要求为 " + device + "。"
+                             "将真实设备执行和可检查的证据列入相关验收条件。不得把 SSH 连通或 CPU 模拟当成设备实测。"
+                             "控制器管理连接，勿自行登录、分配设备或索取凭据。")
+        if ssh:
+            instructions += ("\n在 /work 运行 python /verify.py 将自动提交远端，在当前轮读取结果、修复并重跑。"
+                             "远端每次使用全新目录，--resume 仍重新验证。可用 --local 调试，不能用其结果送审。"
+                             "只有完整远程计划通过才返回 passed。若连接或调度受阻，报告 blocked 并说明所需外部条件。")
+        if self.windows:
+            _windows_inputs(root)
+            instructions = instructions.replace("/verify.py", "verify.py").replace("/work/", "./").replace("/work ", "当前角色目录 ")
+            instructions += "\n使用 Windows 原生环境，仅访问当前角色目录。public 和 inbox 只读。"
         (root / "AGENTS.md").write_text(instructions, encoding="utf-8")
         prompt = (instructions +
                   "\n当前阶段 " + stage + "。不委派，不访问认证信息。仅按 JSON Schema 回复。"
@@ -221,19 +254,36 @@ class Codex:
         print(f"[{role}] {stage} {key}", flush=True)
         save(call / "schema.json", schema)
         save(log / "request.json", request)
-        cmd = _mounts(root, call, self.assets, npu)
+        if self.windows:
+            cmd = [doctor.windows_cli()]
+        elif ssh:
+            cmd = _mounts(root, call, self.assets, npu, ssh=True)
+        else:
+            cmd = _mounts(root, call, self.assets, npu)
         profile = self.roles[role]
         save(log / "model.json", profile)
-        cmd.extend(["exec", "--model", profile["model"], "-c", f'model_reasoning_effort="{profile["effort"]}"',
-                    "--json", "--sandbox", "workspace-write", "--skip-git-repo-check",
-                    "--output-schema", "/call/schema.json", "-o", "/call/answer.json"])
+        cmd.extend(["exec", "--model", profile["model"], "-c", f'model_reasoning_effort="{profile["effort"]}"'])
+        if self.windows:
+            cmd.extend(["--ignore-user-config", "-c", 'windows.sandbox="elevated"', "-c", 'approval_policy="never"'])
+        directory = str(call) if self.windows else "/call"
+        mode = "read-only" if self.windows and role != "developer" else "workspace-write"
+        cmd.extend(["--json", "--sandbox", mode, "--skip-git-repo-check",
+                    "--output-schema", directory + "/schema.json", "-o", directory + "/answer.json"])
         if previous:
             cmd += ["resume", previous]
+        elif self.windows:
+            cmd += ["--no-subagents"]
         env = {k: v for k, v in os.environ.items() if k.lower() in
                {"lang", "http_proxy", "https_proxy", "all_proxy", "no_proxy", "ld_library_path"}}
         env.update(CODEX_HOME="/cli", CODEX_SQLITE_HOME="/cli", HOME="/tmp", TMPDIR="/tmp",
                    PATH=f"/tools/bin:{sys.prefix}/bin:{sys.base_prefix}/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                    PYTHONDONTWRITEBYTECODE="1", OMP_NUM_THREADS="1")
+        if self.windows:
+            env = {k: v for k, v in os.environ.items() if k.upper() in {
+                "APPDATA", "LOCALAPPDATA", "USERPROFILE", "SYSTEMROOT", "SYSTEMDRIVE", "PROGRAMDATA",
+                "PROGRAMFILES", "PROGRAMFILES(X86)", "COMSPEC", "TEMP", "TMP", "USERNAME", "USERDOMAIN",
+                "PATH", "PATHEXT", "CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}}
+            env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", OMP_NUM_THREADS="1")
         events = log / "events.jsonl"
         broker = process = None
         with events.open("wb") as stdout, (log / "stderr.log").open("wb") as stderr:
@@ -242,10 +292,14 @@ class Codex:
                     broker = subprocess.Popen([sys.executable, "-I", str(HERE / "npu.py"), "--serve",
                                                root, self.assets, call / "channel", jobs],
                                               cwd="/", stdin=subprocess.DEVNULL, stdout=stderr, stderr=stderr)
-                process = subprocess.Popen(cmd + ["-"], env=env, stdin=subprocess.PIPE,
-                                           stdout=stdout, stderr=stderr)
                 try:
-                    process.communicate(prompt.encode(), timeout=self.timeout)
+                    channel = (root if self.windows else call) / "channel"
+                    service = remote.serve(root, channel, request, self.remote, log, self.timeout) if ssh else nullcontext()
+                    with service:
+                        process = subprocess.Popen(cmd + ["-"], env=env, stdin=subprocess.PIPE,
+                                                   cwd=root if self.windows else None,
+                                                   stdout=stdout, stderr=stderr)
+                        process.communicate(prompt.encode(), timeout=self.timeout)
                 except subprocess.TimeoutExpired:
                     raise TimeoutError(f"Role {role} exceeded {self.timeout}s. Check {log}") from None
             finally:

@@ -504,6 +504,10 @@ def resume(out, ask, rounds):
             else:
                 answer = timer.invoke(ask, root, load(inbox / "request.json"), SCHEMAS[stage], state)
             answer = validate_reply(stage, answer)
+            if (stage == "develop" and answer["status"] == "passed"
+                    and load(out / "public/resources.json").get("backend") == "ssh"):
+                import remote
+                remote.require_verified(root, request)
             if not receipt.exists():
                 save(receipt, dict(stage=stage, request=request, references=references, answer=answer))
             if stage == "analyze":
