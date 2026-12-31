@@ -8,6 +8,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 import flow
+import metrics
 import verification
 
 
@@ -227,6 +228,12 @@ class Workflow(unittest.TestCase):
                 self.start()
         self.assertEqual(flow.resume(self.out, None, 1), 0)
         self.assertEqual(self.calls, ["analyze", "develop", "review", "decide"])
+        log = self.out / "final/metrics.jsonl"
+        self.assertEqual(metrics.summary(log)["leader"]["calls"], 2)
+        verdicts = [r for r in metrics.events(log) if r["stage"] == "decide"]
+        self.assertEqual([v["status"] for v in verdicts], ["interrupted", "ok"])
+        self.assertTrue(verdicts[-1]["reused_reply"])
+        self.assertEqual(verdicts[-1]["seconds"], 0)
 
     def test_final_report_can_retry_offline_without_rerunning_roles(self):
         with patch("verification.report", side_effect=OSError(errno.ENOSPC, "No space")):
@@ -236,6 +243,8 @@ class Workflow(unittest.TestCase):
         self.assertFalse((self.out / "final").exists())
         self.assertEqual(flow.resume(self.out, None, 1), 0)
         self.assertTrue((self.out / "final/evidence/self-test.md").is_file())
+        events = list(metrics.events(self.out / "final/metrics.jsonl"))
+        self.assertEqual([r["status"] for r in events if r["stage"] == "export"], ["error", "ok"])
         self.assertEqual(self.calls, ["analyze", "develop", "review", "decide"])
         (self.out / "final/evidence/self-test.md").unlink()
         with self.assertRaises((OSError, ValueError)):

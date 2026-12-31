@@ -282,6 +282,18 @@ def start(source, task, out, rounds, resources, ask, *, runtime=None):
         raise ValueError("Use a positive round limit and an empty output directory")
     validate(task, obj(requirement=STR))
     (out / "controller").mkdir(mode=0o700)
+    setup = metrics.Stage(out, "setup")
+    try:
+        _initialize(source, task, out, resources, runtime)
+    except (Exception, KeyboardInterrupt):
+        setup.record["status"] = "error"
+        raise
+    finally:
+        setup.finish()
+    return resume(out, ask, rounds)
+
+
+def _initialize(source, task, out, resources, runtime):
     if runtime is not None:
         save(out / "controller/runtime.json", runtime)
     (out / "deliveries").mkdir()
@@ -308,7 +320,6 @@ def start(source, task, out, rounds, resources, ask, *, runtime=None):
                  registry=[], constraints=[], previous_result=None)
     convergence.initialize(state, (runtime or {}).get("policy", {}))
     save(out / "controller/state.json", state)
-    return resume(out, ask, rounds)
 
 
 def check_final(out, number):
@@ -358,9 +369,8 @@ def _publish(out, folder, summary):
             target.mkdir(parents=True)
             for path in attempt.glob("*.json"):
                 shutil.copyfile(path, target / path.name)
-    for name in ("findings.json", "metrics.jsonl"):
-        if (out / "controller" / name).is_file():
-            shutil.copyfile(out / "controller" / name, tmp / name)
+    if (out / "controller/findings.json").is_file():
+        shutil.copyfile(out / "controller/findings.json", tmp / "findings.json")
     if (out / "designs").is_dir():
         shutil.copytree(out / "designs", tmp / "review_history/designs")
     (tmp / "summary.md").write_text(summary + "\n", encoding="utf-8")
@@ -420,8 +430,9 @@ def resume(out, ask, rounds):
         save(path, state)
     objective = load(public / "objective.json")["requirement"]
     while state["status"] != "completed":
-        before = load(path)
         n, stage = state["round"], state["stage"]
+        timer = metrics.Stage(out, stage, n, state["attempt"])
+        before = load(path)
         save(public / "requirements_registry.json", state["registry"])
         save(out / "controller/findings.json", state["findings"])
         budget = state["policy"]["budget_seconds"]
@@ -438,6 +449,7 @@ def resume(out, ask, rounds):
         ticket = state.pop("pending", None) or uuid4().hex
         if not isinstance(ticket, str) or len(ticket) != 32 or not all(c in "0123456789abcdef" for c in ticket):
             raise ValueError("Invalid pending role call")
+        timer.record["ticket"] = ticket
         try:
             save(path, dict(state, status="running", pending=ticket))
             state.pop("error", None)
@@ -483,13 +495,14 @@ def resume(out, ask, rounds):
             # (in particular, a potentially expensive Developer training turn).
             receipt = out / "controller" / f"reply-{ticket}.json"
             if receipt.exists():
+                timer.record["reused_reply"] = True
                 record = load(receipt)
                 if (record["stage"] != stage or record["request"] != request
                         or record.get("references", {}) != references):
                     raise ValueError("Pending reply does not match the current stage")
                 answer = record["answer"]
             else:
-                answer = metrics.invoke(ask, stage, root, load(inbox / "request.json"), SCHEMAS[stage], state, ticket)
+                answer = timer.invoke(ask, root, load(inbox / "request.json"), SCHEMAS[stage], state)
             answer = validate_reply(stage, answer)
             if not receipt.exists():
                 save(receipt, dict(stage=stage, request=request, references=references, answer=answer))
@@ -514,6 +527,7 @@ def resume(out, ask, rounds):
                     state.pop("critique")
             elif stage == "develop":
                 snapshot(root, folder, state, request, answer)
+                timer.record["status"] = answer["status"]
                 state["previous_result"] = dict(round=n, workspace="workspace/project/", **answer)
                 state["stage"] = "triage" if answer["status"] == "blocked" else "review"
             elif stage == "triage":
@@ -539,8 +553,10 @@ def resume(out, ask, rounds):
                                                         outcome=convergence.status(state)))
             save(path, state)
             if state["status"] == "paused":
+                timer.record["status"] = "paused"
                 return 1
         except (Exception, KeyboardInterrupt) as exc:
+            timer.record["status"] = "interrupted" if isinstance(exc, KeyboardInterrupt) else "error"
             # Rejected outputs must be corrected by the role on an explicit resume.
             before.update(spent=state["spent"], attempt_seconds=state.get("attempt_seconds", 0))
             before.pop("pending", None)
@@ -549,4 +565,6 @@ def resume(out, ask, rounds):
                 before["pending"] = ticket
             save(path, dict(before, status="error", error=str(exc) or type(exc).__name__))
             raise
+        finally:
+            timer.finish()
     return 0

@@ -83,14 +83,24 @@ python rsi.py --resume runs/rsi-EXAMPLE --rounds 6 --budget-minutes 160
 | --- | --- |
 | `controller/state.json` | 检查点、代码版本、轮次、尝试、根因历史、预算 |
 | `controller/findings.json` | 由检查点派生的完整缺陷台账 |
-| `controller/metrics.jsonl` | 每次调用的阶段、耗时、工具与命令计数、CLI 可用时的会话累计 Token 快照 |
+| `controller/metrics.jsonl` | 按发生顺序追加的阶段计时、验收明细、调用目录编号、工具与命令计数和可用的会话累计 Token 快照 |
+| `agents/developer/experiments/metrics.jsonl` | 验收执行器的私有计时。每次执行一条，涵盖定向调试、重试和复用，独立于会被后续执行覆盖的 `results.json` |
 | `designs/round-NNN/` | 设计、方案检视和裁决 |
 | `agents/developer/experiments/round-NNN/attempt-NNN/` | 原始日志和结构化结果 |
 | `deliveries/round-NNN/` | 最新候选、累计及增量补丁、验收计划、证据和逐项结果 |
 | `attempts/round-NNN/attempt-NNN/` | 同轮之前已经审查的不可变候选记录 |
 | `final/` | 正式交付，导出时生成 `evidence/self-test.md`，附缺陷台账、计时记录和评审历史 |
 
-查看 `--status RUN --json` 时，区分角色调用累计耗时、各检查命令耗时和端到端实际时间。并行检查的耗时不能直接相加。CLI 续用同一会话时不能累加历史 Token 快照。工具统计依赖 CLI 实际发出的事件类型。
+### 如何定位慢阶段
+
+正式任务退出时打印计时汇总。运行 `rsi --status "$RUN"` 可离线重看，附加 `--json` 可读取 `timing.rounds[].attempts[].stages[]`。正在运行的阶段结束后才会入账。旧日志仅有调用耗时时，`timing.partial` 为真。完全没有计时日志的旧任务返回 `timing: null`。
+
+1. 先看 `timing.active_seconds`。它等于初始化、各轮和最终导出的已记录耗时之和。暂停、进程退出后等待恢复的时间、运行前的环境检查不计入。初始化与导出单列，导出失败后离线重试也计时。
+2. 按轮次和尝试查看各阶段。审查模式 `full`、`incremental`、`final` 分开记录。阶段总耗时包括准备、调用和交接，交接时间包括校验、快照和保存结果。中断后若已保存答复，恢复只计控制器工作，`reused_reply` 为真。
+3. 开发阶段下的 `verification[]` 保留每次验收用时，`checks` 按检查 ID 记录开始时间、耗时和状态。缓存命中 `cached` 与依赖失败跳过 `skipped` 的执行时间为零，无新的开始时间。并行检查存在重叠，计划用时取实际经过时间。验收已包含在开发阶段，不再累加。此处只统计验收执行器运行的检查。
+4. 在原始日志中用 `round`、`attempt`、`stage` 和 `started_at`（Unix 秒）定位记录。`logs` 列出本次调用及重试对应的 `controller/logs/<编号>/`。原始记录的 `stage_seconds` 对应汇总阶段的 `seconds`，原始 `seconds` 对应 `call_seconds`。角色调用含自动重试和退避，仍用于预算。控制器时间包含初始化和导出。
+
+完成后 `final/metrics.jsonl` 保存同一份计时记录。计时日志不收集命令正文、脚本输出和角色对话。CLI 续用同一会话时不能累加历史 Token 快照。工具统计依赖 CLI 实际发出的事件类型。
 
 ## 回归验证
 

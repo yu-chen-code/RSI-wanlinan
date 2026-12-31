@@ -180,6 +180,7 @@ class Codex:
 
     def __call__(self, stage, root, request, schema):
         self.last_usage = None
+        self.log_ids = []
         return recovery.invoke(lambda: self._run(stage, root, request, schema),
                                stage=stage, private=root.parents[1] / "controller",
                                retries=self.retries, delay=self.retry_delay)
@@ -188,6 +189,7 @@ class Codex:
         role = root.name
         private = root.parents[1] / "controller"
         key = f"{request.get('round', 0):03d}-{stage}-{uuid4().hex[:10]}"
+        self.log_ids.append(key)
         log = private / "logs" / key
         call = log / "call"
         call.mkdir(mode=0o700, parents=True)

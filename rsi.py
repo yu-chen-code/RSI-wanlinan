@@ -171,9 +171,33 @@ def status(out, as_json):
         fields["next_step"] = state.get("direction", "")
     if state.get("error"):
         fields["error"] = state["error"]
-    print(json.dumps(fields, ensure_ascii=False) if as_json else
-          "\n".join(f"{k}: {v}" for k, v in fields.items()))
+    path = out / "controller/metrics.jsonl"
+    if as_json:
+        fields["timing"] = metrics.timing(path) if path.is_file() else None
+        print(json.dumps(fields, ensure_ascii=False))
+    else:
+        print("\n".join(f"{k}: {v}" for k, v in fields.items()))
+        print_timing(out)
     return 0
+
+
+def print_timing(out):
+    path = out / "controller/metrics.jsonl"
+    try:
+        if path.is_file():
+            print(metrics.render(metrics.timing(path)))
+            print(f"  {path}")
+    except OSError as exc:
+        print(f"RSI: cannot read stage timing: {exc}", file=sys.stderr)
+
+
+def run_task(out, operation, *args, **kwargs):
+    try:
+        code = operation(*args, **kwargs)
+    finally:
+        print_timing(out)
+    print(flow.load(out / "controller/state.json")["status"])
+    return code
 
 
 @contextmanager
@@ -199,7 +223,9 @@ def execute(args, out=None):
         state = flow.load(out / "controller/state.json")
         if state["status"] == "completed":
             flow.check_final(out, f"round-{state['round']:03d}")
-            print(out, "completed", sep="\n")
+            print(out)
+            print_timing(out)
+            print("completed")
             return 0
         if previous is not None and "policy" not in previous and "policy" in state:
             previous["policy"] = state["policy"]
@@ -211,9 +237,7 @@ def execute(args, out=None):
     if out and state["stage"] == "export":
         # An already approved delivery only needs local files, even after releasing devices.
         print(out, flush=True)
-        code = flow.resume(out, None, profile["rounds"])
-        print(flow.load(out / "controller/state.json")["status"])
-        return code
+        return run_task(out, flow.resume, out, None, profile["rounds"])
     ascend = profile["backend"] == "ascend"
     assets = Path(profile["assets"]) if profile["assets"] else None
     repo = args.repo or (Path.cwd() if args.task else None)
@@ -246,7 +270,7 @@ def execute(args, out=None):
             state["policy"]["budget_seconds"] = profile["policy"]["budget_seconds"]
             flow.save(out / "controller/state.json", state)
         print(out, flush=True)
-        code = flow.resume(out, ask, profile["rounds"])
+        return run_task(out, flow.resume, out, ask, profile["rounds"])
     else:
         if args.task:
             task = json.loads(args.task.read_text(encoding="utf-8-sig"))
@@ -257,9 +281,7 @@ def execute(args, out=None):
         with run_lock(out):
             if args.preflight:
                 return preflight(out, resources, ask, runtime=profile)
-            code = flow.start(repo, task, out, profile["rounds"], resources, ask, runtime=profile)
-    print(flow.load(out / "controller/state.json")["status"])
-    return code
+            return run_task(out, flow.start, repo, task, out, profile["rounds"], resources, ask, runtime=profile)
 
 
 def main():

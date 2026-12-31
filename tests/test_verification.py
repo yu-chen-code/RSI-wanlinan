@@ -49,6 +49,14 @@ class Verification(unittest.TestCase):
         with patch.object(v, "execute", side_effect=AssertionError("must not execute checks")):
             self.assertEqual(self.run_plan(resume=True), 0)
             self.assertEqual([c["id"] for c in self.collect()], ["R", "S"])
+        runs = (self.root / "experiments/metrics.jsonl").read_text().splitlines()
+        original, cached = map(json.loads, runs)
+        self.assertEqual(original["checks"]["first"]["status"], "passed")
+        self.assertGreaterEqual(original["checks"]["first"]["started_at"], original["started_at"])
+        self.assertGreaterEqual(original["checks"]["second"]["started_at"], original["checks"]["first"]["started_at"])
+        self.assertEqual(cached["checks"]["first"], dict(status="cached", seconds=0))
+        self.assertNotIn("command", runs[0])
+        self.assertNotIn("RSI_METRICS", runs[0])
         (self.out / "first.log").write_text("replaced")
         with self.assertRaises(ValueError):
             self.collect()
@@ -99,6 +107,10 @@ class Verification(unittest.TestCase):
             self.assertIs(rows["first"]["timeout"], timeout)
             self.assertIn("skipped", rows["second"])
             self.assertFalse((self.out / "second.log").exists())
+            record = json.loads((self.root / "experiments/metrics.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["checks"]["first"]["status"], "timeout" if timeout else "failed")
+            self.assertEqual(record["checks"]["second"], dict(status="skipped", seconds=0))
 
     def test_parallel_independent_checks_and_exclusive_barrier(self):
         import threading

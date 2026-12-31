@@ -166,7 +166,7 @@ def execute(root, out, check):
     cmd = command(check, root)
     key = check["id"]
     log = out / (key + ".log")
-    start = time.monotonic()
+    start, started_at = time.perf_counter(), time.time()
     timed_out = False
     with log.open("wb") as stream:
         with subprocess.Popen(cmd, cwd=root / "workspace/project", stdin=subprocess.DEVNULL,
@@ -188,8 +188,8 @@ def execute(root, out, check):
                     raise
                 timed_out = True
     tests = assertions(check, log)
-    return dict(exit_code=proc.returncode, timeout=timed_out, command=cmd,
-                seconds=round(time.monotonic()-start, 3), sha256=digest(log), assertions=tests,
+    return dict(exit_code=proc.returncode, timeout=timed_out, command=cmd, started_at=started_at,
+                seconds=round(time.perf_counter() - start, 6), sha256=digest(log), assertions=tests,
                 passed=not timed_out and proc.returncode == 0 and all(a["passed"] for a in tests))
 
 def verify_record(check, row, out):
@@ -207,6 +207,34 @@ def verify_record(check, row, out):
 def run(root, jobs=1, only=(), resume=False):
     root = root.resolve()
     request = read(root / "inbox/request.json")
+    rows, reused = {}, set()
+    start, started_at = time.perf_counter(), time.time()
+    status = "error"
+    try:
+        code = _run(root, request, jobs, only, resume, rows, reused)
+        status = "failed" if code else "passed"
+        return code
+    finally:
+        # Keep all invocations, including --only and retries overwritten in results.json.
+        # This private file sits outside the evidence directory sent to the Leader.
+        checks = {}
+        for key, row in rows.items():
+            result = ("cached" if key in reused else "skipped" if "skipped" in row else
+                      "timeout" if row["timeout"] else "passed" if row["passed"] else "failed")
+            if result in ("cached", "skipped"):
+                checks[key] = dict(status=result, seconds=0)
+            else:
+                checks[key] = dict(status=result, seconds=row["seconds"], started_at=row["started_at"])
+        record = dict(round=request["round"], attempt=request["attempt"], started_at=started_at,
+                      seconds=round(time.perf_counter() - start, 6), status=status, checks=checks)
+        try:
+            with (root / "experiments/metrics.jsonl").open("a", encoding="utf-8") as stream:
+                print(json.dumps(record), file=stream)
+        except OSError as exc:
+            print(f"RSI: cannot record verification timing: {exc}", file=sys.stderr)
+
+
+def _run(root, request, jobs, only, resume, rows, reused):
     active = {r["id"] for r in request["requirements"]} | set(request["regression_requirements"])
     checks = validate_plan(root, active)
     out = output_dir(root, request)
@@ -222,8 +250,7 @@ def run(root, jobs=1, only=(), resume=False):
         selected.update(deps)
     previous = read(target) if resume and target.exists() else {}
     reusable = previous.get("checks", {}) if previous.get("revision") == revision else {}
-    rows = {}
-    pending, reused = selected.copy(), set()
+    pending = selected.copy()
 
     def persist(final=False):
         write(target, dict(revision=revision, checks=rows, complete=final and rows.keys() == checks.keys()))
@@ -265,7 +292,7 @@ def run(root, jobs=1, only=(), resume=False):
     persist(final=True)
     for key, row in rows.items():
         print(key, "cached" if key in reused else "passed" if row["passed"] else "FAILED",
-              row.get("seconds", "-"), row.get("skipped", ""), key + ".log")
+              0 if key in reused else row.get("seconds", "-"), row.get("skipped", ""), key + ".log")
         if not row["passed"]:
             print("exit", row.get("exit_code"), "timeout", row.get("timeout"),
                   [v["detail"] for v in row.get("assertions", []) if not v["passed"]])

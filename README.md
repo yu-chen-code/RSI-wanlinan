@@ -111,6 +111,8 @@ rsi --resume "$RUN"
 rsi --resume "$RUN" --rounds 10
 ```
 
+任务完成、暂停、中断或达到上限时，终端自动打印各轮、各次尝试、阶段和验收检查的耗时，以及各角色、控制器和累计执行时间。`rsi --status "$RUN"` 可再次查看，`--json` 的 `timing` 字段便于进一步统计。原始记录在 `controller/metrics.jsonl`，完成后随 `final/metrics.jsonl` 交付。验收时间已包含在开发阶段，暂停等待恢复的时间不计入累计执行。[计时口径和日志字段](docs/verification.md#结果与测量)
+
 |状态|下一步|
 |---|---|
 |`ready` / `running`|查看 `controller/logs/`。原进程意外退出后可在同目录恢复。目录锁阻止两个控制器同时写入。|

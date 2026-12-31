@@ -77,11 +77,14 @@ $RUN/
 │   └── baseline/                     启动时的项目源码快照
 ├── agents/<角色>/outbox/
 │   └── <调用编号>.json                该角色一次调用的结构化答复
+├── agents/developer/experiments/
+│   ├── metrics.jsonl                验收执行器的逐次计时，控制器按开发调用汇总
+│   └── round-001/attempt-001/       本次验收原始结果和日志
 ├── controller/
 │   ├── state.json                    当前状态、轮次、阶段和错误信息
 │   ├── runtime.json                  角色配置、后端、资产位置与运行参数
 │   ├── findings.json                缺陷台账与复核结果
-│   ├── metrics.jsonl                角色调用耗时与可用统计
+│   ├── metrics.jsonl                初始化、阶段、验收、导出耗时与调用日志编号
 │   ├── retries.jsonl                 可重试故障的退避记录（发生时）
 │   ├── reply-<编号>.json             格式校验通过后的阶段答复，供中断恢复
 │   ├── sessions.json                 各角色恢复会话所用的标识
@@ -124,7 +127,7 @@ $RUN/
 │       └── attempt-001/              results.json 和检查日志
 └── final/                            完整终审并通过验收后导出
     ├── findings.json                 最终缺陷台账
-    ├── metrics.jsonl                 角色调用统计
+    ├── metrics.jsonl                 截至成功导出的完整计时记录
     ├── summary.md                    Leader 最终总结
     ├── accepted.patch                最终接受的累计补丁
     ├── project/                      最终项目快照

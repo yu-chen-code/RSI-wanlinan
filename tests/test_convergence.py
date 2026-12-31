@@ -1,6 +1,7 @@
 """Scripted roles, real Git workspaces and actual isolated Python check commands."""
 from contextlib import redirect_stdout
 import io
+from itertools import count
 import json
 from pathlib import Path
 import subprocess
@@ -173,6 +174,53 @@ class Decisions(unittest.TestCase):
             self.assertEqual(stats["commands"], 2)
             self.assertEqual(stats["latest_session_tokens"]["input_tokens"], 140)
 
+    def test_timing_excludes_pause_gaps_and_nested_parallel_checks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            metrics.log(path, dict(stage="setup", stage_seconds=2, started_at=0))
+            checks = {key: dict(status="passed", seconds=4) for key in ("a", "b")}
+            metrics.log(path, dict(stage="develop", role="developer", round=1, attempt=1, started_at=2,
+                                   seconds=8, stage_seconds=10, verification=[
+                                       dict(status="passed", seconds=5, checks=checks)]))
+            metrics.log(path, dict(stage="review", role="reviewer", round=1, attempt=1, started_at=12,
+                                   seconds=3, stage_seconds=4))
+            metrics.log(path, dict(stage="develop", role="developer", round=2, attempt=1, started_at=3600,
+                                   seconds=7, stage_seconds=8))
+            metrics.log(path, dict(stage="export", stage_seconds=1, started_at=3608))
+            data = metrics.timing(path / "metrics.jsonl")
+            self.assertEqual([r["seconds"] for r in data["rounds"]], [14, 8])
+            self.assertEqual(data["active_seconds"], 25)
+            self.assertEqual(data["controller_seconds"], 7)
+            self.assertEqual(data["roles"], {"developer": 15, "reviewer": 3})
+            self.assertIn("验收 #1 passed  5.000s", metrics.render(data))
+
+    def test_timing_reads_old_log_and_skips_a_partial_write(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            metrics.log(path, dict(stage="analyze", role="leader", round=1, seconds=12))
+            log = path / "metrics.jsonl"
+            with log.open("a") as stream:
+                stream.write('{"stage": "develop"')
+            data = metrics.timing(log)
+            self.assertTrue(data["partial"])
+            self.assertEqual(data["active_seconds"], 12)
+            self.assertIn("旧记录", metrics.render(data))
+
+    def test_only_timing_fields_from_this_call_cross_the_developer_boundary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            event = dict(round=1, attempt=2, started_at=100, seconds=4, status="passed",
+                         checks={"test": dict(status="passed", seconds=1.5, output="PRIVATE"),
+                                 "not a check": dict(status="passed", seconds=3)}, script="PRIVATE")
+            log = path / "metrics.jsonl"
+            metrics.log(path, event)
+            offset = log.stat().st_size
+            metrics.log(path, dict(event, attempt=3))
+            metrics.log(path, event)
+            run, = metrics.verification_runs(log, offset, event)
+            self.assertEqual(run["checks"], {"test": {"status": "passed", "seconds": 1.5}})
+            self.assertNotIn("PRIVATE", json.dumps(run))
+
 
 class Integration(unittest.TestCase):
     def setUp(self):
@@ -253,7 +301,35 @@ class Integration(unittest.TestCase):
                           runtime={"policy": settings} if settings else None)
 
     def test_default_flow_local_repair_and_full_release(self):
-        self.assertEqual(self.start(), 0)
+        with redirect_stdout(io.StringIO()) as console:
+            self.assertEqual(rsi.run_task(self.out, self.start), 0)
+        for label in ("RSI 计时", "尝试 2", "审查/incremental", "审查/final", "验收 #1", "累计执行", "completed"):
+            self.assertIn(label, console.getvalue())
+        with redirect_stdout(io.StringIO()) as query:
+            self.assertEqual(rsi.status(self.out, True), 0)
+        report = json.loads(query.getvalue())
+        timing = report["timing"]
+        self.assertFalse(timing["partial"])
+        self.assertEqual(report["role_metrics"]["reviewer"]["calls"], 3)
+        self.assertEqual(set(timing["roles"]), {"leader", "developer", "reviewer"})
+        self.assertAlmostEqual(timing["active_seconds"], timing["controller_seconds"] + sum(timing["roles"].values()))
+        first, second = timing["rounds"][0]["attempts"]
+        self.assertEqual([first["attempt"], second["attempt"]], [1, 2])
+        for attempt in (first, second):
+            self.assertAlmostEqual(attempt["seconds"], sum(s["seconds"] for s in attempt["stages"]))
+            development, = [s for s in attempt["stages"] if s["stage"] == "develop"]
+            run, = development["verification"]
+            self.assertEqual(run["checks"]["unit"]["status"], "passed")
+            self.assertGreaterEqual(run["checks"]["unit"]["started_at"], run["started_at"])
+            self.assertLessEqual(run["seconds"], development["call_seconds"])
+        self.assertNotIn("developer-only", query.getvalue())
+        self.assertEqual((self.out / "controller/metrics.jsonl").read_bytes(),
+                         (self.out / "final/metrics.jsonl").read_bytes())
+        before = (self.out / "controller/metrics.jsonl").read_bytes()
+        with redirect_stdout(io.StringIO()) as completed:
+            self.assertEqual(rsi.execute(None, self.out), 0)
+        self.assertIn("累计执行", completed.getvalue())
+        self.assertEqual((self.out / "controller/metrics.jsonl").read_bytes(), before)
         self.assertEqual(self.calls, ["analyze", "develop", "review", "decide",
                                       "develop", "review", "review", "decide"])
         self.assertEqual(self.modes, ["full", "incremental", "final"])
@@ -272,7 +348,9 @@ class Integration(unittest.TestCase):
         self.assertEqual(flow.load(self.out / "final/findings.json")[0]["status"], "verified")
         self.assertTrue((self.out / "final/review_history/round-001/revisions/attempt-001/decision.json").is_file())
         flow.check_final(self.out, "round-001")
-        self.assertEqual(len((self.out / "controller/metrics.jsonl").read_text().splitlines()), len(self.calls))
+        events = list(metrics.events(self.out / "controller/metrics.jsonl"))
+        self.assertEqual([r["stage"] for r in events], ["setup", *self.calls, "export"])
+        self.assertTrue(all(r["stage_seconds"] >= r["seconds"] for r in events))
         self.assertEqual((self.out / "final/project/value").read_text(), "2")
 
     def test_round_limit_records_open_issue_and_resume(self):
@@ -282,9 +360,13 @@ class Integration(unittest.TestCase):
         self.assertEqual(flow.resume(self.out, self.ask, 2), 0)
         self.assertEqual(self.modes, ["full", "full"])
         self.assertEqual(flow.load(self.state)["round"], 2)
+        timing = metrics.timing(self.out / "controller/metrics.jsonl")
+        self.assertEqual([r["round"] for r in timing["rounds"]], [1, 2])
+        self.assertAlmostEqual(timing["active_seconds"], timing["setup_seconds"] + timing["export_seconds"]
+                               + sum(r["seconds"] for r in timing["rounds"]))
 
     def test_budget_stop_does_not_publish(self):
-        with patch("metrics.time.monotonic", side_effect=[0.0, 1.1]):
+        with patch("metrics.time.perf_counter", side_effect=count(0, 1.1)):
             self.assertEqual(self.start(budget_seconds=1), 1)
         self.assertEqual(self.calls, ["analyze"])
         self.assertEqual(flow.load(self.state)["status"], "budget_limit")
@@ -338,3 +420,5 @@ class Integration(unittest.TestCase):
         self.assertEqual(flow.resume(self.out, self.ask, 1), 0)
         self.assertEqual(seen[0], seen[1])
         self.assertEqual(flow.load(self.state)["revision"], 2)
+        stages = metrics.timing(self.out / "final/metrics.jsonl")["rounds"][0]["attempts"][1]["stages"]
+        self.assertEqual([s["status"] for s in stages[:2]], ["interrupted", "passed"])
