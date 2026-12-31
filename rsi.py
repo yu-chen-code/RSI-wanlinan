@@ -16,11 +16,16 @@ import doctor
 import flow
 import convergence
 import metrics
+import remote_config
 from recovery import migrate_leader
 import settings
 
 
-def environment(ascend, assets):
+def environment(ascend, assets, remote=None):
+    if remote:
+        return dict(backend="ssh", device=remote.get("device"), assets=None, devices=[],
+                    instructions="本地开发，运行 verify.py 时由控制器提交远程验收。"
+                                 "涉及指定设备的条件必须覆盖真实执行与设备断言，不能用本机结果代替。")
     if ascend:
         import npu
         return dict(devices=npu.settings(), command="python /npu.py", assets="/resources",
@@ -84,7 +89,8 @@ def arguments():
     parser.add_argument("--json", action="store_true", help="machine output for --doctor or --status")
     parser.add_argument("--repo", type=Path, help="target Git root (default: current directory for a task)")
     parser.add_argument("--runs", type=Path, default=Path("runs"), help="output parent for new runs")
-    parser.add_argument("--backend", choices=("local", "ascend"), help="default: local, or reuse saved backend")
+    parser.add_argument("--backend", choices=("local", "ascend", "ssh"), help="ask on new tasks, reuse on resume")
+    remote_config.arguments(parser)
     parser.add_argument("--wln", action="store_const", const="ascend", dest="legacy", help=argparse.SUPPRESS)
     parser.add_argument("--assets", type=Path, help="read-only task inputs, required for Ascend")
     parser.add_argument("--config", type=Path, help="explicit JSON model configuration")
@@ -128,8 +134,8 @@ def runtime_options(args, saved=None):
             roles = frozen
         if roles != frozen:
             raise ValueError("Cannot switch role models on resume. Omit overrides or start a new run.")
-    backend = args.backend or previous.get("backend", "local")
-    if backend not in ("ascend", "local"):
+    backend, remote = remote_config.resolve(args, previous)
+    if backend not in ("ascend", "local", "ssh") or (backend == "ssh") != bool(remote):
         raise ValueError("Invalid backend")
     assets = args.assets or previous.get("assets")
     if assets is not None:
@@ -137,6 +143,10 @@ def runtime_options(args, saved=None):
     if saved is not None and (backend != saved["backend"] or assets != saved["assets"]):
         raise ValueError("Cannot change the backend or asset directory on resume")
     opts = dict(version=1, roles=roles, backend=backend, assets=assets)
+    if remote:
+        if assets:
+            raise ValueError("SSH does not upload --assets. Use inputs already available on the remote system")
+        opts["remote"] = remote
     overrides = {key: getattr(args, key) for key in ("max_attempts", "redesign_after", "fix_timeout",
                                                     "reset_every", "public_paths") if getattr(args, key) is not None}
     if args.design_review:
@@ -202,6 +212,18 @@ def run_task(out, operation, *args, **kwargs):
 
 @contextmanager
 def run_lock(out):
+    if os.name == "nt":
+        import msvcrt
+        # The run itself must still be empty when flow.start initializes it.
+        lock = out.with_name("." + out.name + ".lock")
+        with open(lock, "a+b", opener=lambda path, flags: os.open(path, flags | os.O_TEMPORARY)) as handle:
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                raise ValueError("Another controller is already using this run") from None
+            yield
+        return
     import fcntl
     descriptor = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -244,6 +266,9 @@ def execute(args, out=None):
     runs = out.parent if out else args.runs.resolve()
     checks = doctor.check(ascend=ascend, repo=repo, assets=assets, runs=runs,
                           min_free_gib=profile["min_free_gib"])
+    remote = profile.get("remote")
+    if remote:
+        checks.append(remote_config.check(remote))
     ok = not any(row["level"] == "error" for row in checks)
     if args.json:
         print(json.dumps(dict(ok=ok, backend=profile["backend"], roles=profile["roles"],
@@ -258,8 +283,8 @@ def execute(args, out=None):
     if args.doctor or not ok:
         return 0 if ok else 2
 
-    resources = environment(ascend, assets)
-    ask = Codex(profile["timeout"], assets, ascend, roles=profile["roles"],
+    resources = environment(ascend, assets, remote)
+    ask = Codex(profile["timeout"], assets, ascend, roles=profile["roles"], remote=remote, windows=os.name == "nt",
                 retries=profile["retries"], retry_delay=profile["retry_delay"])
     if out:
         if resources != flow.load(out / "public/resources.json"):
@@ -290,8 +315,8 @@ def main():
         if args.status:
             return status(args.status, args.json)
         if args.resume:
-            if not sys.platform.startswith("linux"):
-                raise ValueError("Resuming RSI requires Linux")
+            if not sys.platform.startswith("linux") and os.name != "nt":
+                raise ValueError("Resuming RSI requires Linux or Windows")
             out = args.resume.resolve(strict=True)
             with run_lock(out):
                 return execute(args, out)

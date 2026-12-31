@@ -45,7 +45,7 @@ class Doctor(unittest.TestCase):
                     self.assertEqual(self.check()["skills"], "error")
                     skill.with_suffix(".missing").rename(skill)
 
-    @patch("doctor.sys.platform", "win32")
+    @patch("doctor.sys.platform", "darwin")
     def test_unsupported_host_and_storage_are_reported_without_creating_runs(self):
         runs = self.root / "other" / "runs"
         checks = self.check(runs=runs, min_free_gib=1e16, assets=self.root)

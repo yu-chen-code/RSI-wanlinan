@@ -5,19 +5,21 @@
 ```text
 请使用 https://github.com/wanlinan/RSI 最新 main 分支的 RSI 自主开发框架，完成下面的开发需求。
 
-请直接开始执行，无需向我确认常规操作。
+请直接开始准备。如果没有指定验收环境，在启动前询问我选择本地、SSH 远端、个人 remote 技能或远程工具。不要根据本机有无加速卡推断验收目标。
 
 一、环境准备
 
 1. 先记录当前打开的 Git 仓库的绝对路径和 HEAD，作为目标项目和开发基线。保留现有未提交改动，不将它们纳入基线。
 2. 在目标项目外创建独立工作目录，克隆最新 RSI main，完整保留隐藏目录及所有内置 Skill。记录两个仓库的完整提交 SHA。
-3. 阅读 RSI 的 README.md，使用 bash install.sh 部署，执行 rsi --doctor，检查 Python、Git、Codex CLI、登录状态、bubblewrap 和权限。
+3. 阅读 RSI 的 README.md。Linux 使用 bash install.sh 部署，Windows 从源码运行 python rsi.py。执行 --doctor 检查本地依赖、登录状态和权限。
 4. 在授权范围内自行解决基础环境问题，不降低框架隔离要求。使用当前账号可用的模型和推理强度，优先使用 RSI 默认配置。
 5. 创建全新的运行记录目录，不影响现有代码和历史实验。如果本消息附有 Ascend 八卡补充要求，优先采用其中指定的环境、仓库、基线和启动顺序。
 
 二、自主开发
 
 将第五节的开发需求原样写入新的 task.json，只包含 requirement 字段。用目标仓库和运行记录根目录的绝对路径设置 REPO 和 RUNS。普通项目使用以下命令启动，八卡项目按第六节执行。
+
+根据用户选择提供执行参数。本地验收使用 --backend local。远端验收按 docs/remote.md 使用 --ssh-host、--remote-tool 或 --remote-skill，核对被授权的目标、容器和调度规则，不能擅自回退到本地。将选择的参数追加到以下命令。
 
 rsi task.json --repo "$REPO" --runs "$RUNS" --rounds 10 --timeout 43200
 

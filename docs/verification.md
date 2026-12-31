@@ -6,7 +6,7 @@
 
 ## 启动与恢复
 
-在已有的 Linux 运行环境中，使用 JSON 任务文件和提交过的目标仓库。
+使用 JSON 任务文件和提交过的目标仓库。新任务在启动前询问执行方式。无人值守时显式指定 `--backend local`、本机 Ascend 或[远程验收选项](remote.md)。SSH 模式下，Developer 在本机调用相同的验收命令，控制器负责提交和回传证据。
 
 ```sh
 python rsi.py task.json --repo /work/my-project

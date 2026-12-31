@@ -120,13 +120,29 @@ def _sandbox(add, cli):
             "Codex 无法在隔离目录启动。请将原生 CLI 而非外层包装脚本加入 PATH，保留配套 codex-resources。")
 
 
+def windows_cli():
+    """Use the native executable, including npm installs that put only a .cmd shim on PATH."""
+    binary = os.environ.get("RSI_CODEX_BIN") or shutil.which("codex.exe")
+    if binary:
+        cli = Path(binary)
+        return str(cli) if cli.is_file() and cli.suffix.lower() == ".exe" else None
+    if os.environ.get("APPDATA"):
+        npm = Path(os.environ["APPDATA"]) / "npm/node_modules/@openai/codex/node_modules/@openai"
+        for path in npm.glob("codex-win32-*/vendor/*/bin/codex.exe"):
+            if path.is_file():
+                return str(path)
+    return None
+
+
 def _codex(add):
-    binary = shutil.which("codex")
+    windows = sys.platform == "win32"
+    binary = windows_cli() if windows else shutil.which("codex")
     cli = Path(binary).resolve() if binary else None
     add("codex", cli is not None, "PATH 中可找到 Codex CLI。", "请安装 Codex CLI 并将其加入 PATH。")
     if cli:
         help_text = _probe(cli, "exec", "--help") or b""
-        add("codex-exec", b"--output-schema" in help_text and
+        compatible = not windows or all(flag in help_text for flag in (b"--ignore-user-config", b"--no-subagents"))
+        add("codex-exec", compatible and b"--output-schema" in help_text and
             _probe(cli, "exec", "resume", "--help") is not None,
             "支持 exec resume 与 --output-schema。", "请升级到支持 exec resume 和 --output-schema 的 CLI。")
         auth = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
@@ -137,7 +153,8 @@ def _codex(add):
             ready = False
         add("codex-auth", ready, "本机登录状态及认证文件可用。未验证远端账号或模型权限。",
             "请用 codex login 登录，确认 CODEX_HOME 下有可读取的 auth.json，单独的密钥环登录无法挂载。")
-    _sandbox(add, cli)
+    if not windows:
+        _sandbox(add, cli)
 
 
 def _ascend(add):
@@ -196,7 +213,12 @@ def check(*, ascend=False, repo=None, assets=None, runs=None, min_free_gib=0):
         rows.append(dict(name=name, level="ok" if passed else "error", message=success if passed else remedy))
 
     linux = sys.platform.startswith("linux")
-    add("linux", linux, "Linux", "控制器需要 Linux 命名空间及 fcntl。")
+    windows = sys.platform == "win32"
+    if windows:
+        add("windows", not ascend and assets is None, "Windows 原生 CLI，按角色复制输入。",
+            "Windows 支持 local 或 ssh，无法挂载 --assets 或使用本机 Ascend 沙箱。")
+    else:
+        add("linux", linux, "Linux", "控制器需要 Linux 或 Windows。")
     add("python", sys.version_info >= (3, 10), sys.version.split()[0], "请使用 Python 3.10 或更高版本。")
     _skills(add)
     git = _probe("git", "--version") is not None
@@ -208,8 +230,8 @@ def check(*, ascend=False, repo=None, assets=None, runs=None, min_free_gib=0):
                runs.resolve() if runs is not None else None, min_free_gib)
     except (OSError, RuntimeError):
         add("paths", False, "", "无法解析路径或查询可用空间，请检查挂载、软链接和权限。")
-    if linux:
+    if linux or windows:
         _codex(add)
-        if ascend:
+        if linux and ascend:
             _ascend(add)
     return rows

@@ -1,10 +1,10 @@
 # RSI · 从一个目标到可检视的代码交付
 
-在 Linux 上给 RSI 一份本地 Git 仓库和一条任务目标。Leader 拆解需求与验收条件，Developer 编写测试、开发和实测，Reviewer 独立检视代码与验收方法。Leader 根据原始目标裁决，决定继续迭代、等待外部条件或导出 `final/`。开发使用独立副本，源仓库保持原样。
+在 Windows 或 Linux 上给 RSI 一份本地 Git 仓库和一条任务目标。Leader 拆解需求与验收条件，Developer 编写测试、开发和实测，Reviewer 独立检视代码与验收方法。Leader 根据原始目标裁决，决定继续迭代、等待外部条件或导出 `final/`。开发使用独立副本，源仓库保持原样。
 
 RSI 固定产品需求，按缺陷跟踪修复。Developer 在沙箱内执行验收计划，控制器核对原始日志并生成逐项结果。局部修复可在同一轮完成，交付前必须经过独立完整审查。参阅[验收计划与迭代策略](docs/verification.md)。
 
-[安装](#安装) · [运行第一个任务](#运行第一个任务) · [配置模型](#配置模型) · [状态与恢复](#状态与恢复) · [Ascend 八卡训练](#ascend-八卡训练) · [角色隔离与交付记录](docs/workflow.md) · [案例索引](docs/cases.md)
+[安装](#安装) · [运行第一个任务](#运行第一个任务) · [SSH 远程验收](docs/remote.md) · [配置模型](#配置模型) · [状态与恢复](#状态与恢复) · [Ascend 八卡训练](#ascend-八卡训练) · [角色隔离与交付记录](docs/workflow.md) · [案例索引](docs/cases.md)
 
 ## 复制到Codex，一键启动
 
@@ -16,11 +16,13 @@ RSI 固定产品需求，按缺陷跟踪修复。Developer 在沙箱内执行验
 | 熟悉 RSI，想用几句话启动任务 | [极简版](prompts/minimal.md)，只填开发需求 |
 | 需要真实八卡 NPU 验收 | 复制[通用版](prompts/general.md)，再追加 [Ascend 八卡补充版](prompts/ascend-8npu.md)，填好环境信息后一起发送 |
 
-RSI 需要可用的 Linux 环境和已登录的 Codex CLI。启动任务会产生模型用量，八卡预检还会占用已分配的设备。请勿在 Prompt 中填写密码、密钥或登录凭据。
+RSI 需要已登录的 Codex CLI。可以在本地开发，用自己的 SSH 配置或远程工具在另一台机器上跑验收。启动任务会产生模型用量，八卡预检还会占用已分配的设备。请勿在 Prompt 中填写密码、密钥或登录凭据。
 
 ## 安装
 
-普通项目不需要 NPU 或指定名称的容器。准备 **Linux、Python 3.10+、Git、Codex CLI 和 bubblewrap**。控制器仅使用 Python 标准库。运行环境需要允许用户、PID 和 IPC 命名空间以及只读挂载。Codex CLI 需要支持 `exec resume`、`--output-schema` 和账号可用的模型。
+Windows 用户可直接用 `python rsi.py` 启动，详见 [Windows 与 SSH 远程验收](docs/remote.md)。
+
+以下安装流程适用于 **Linux、Python 3.10+、Git、Codex CLI 和 bubblewrap**。控制器仅使用 Python 标准库。运行环境需要允许用户、PID 和 IPC 命名空间以及只读挂载。Codex CLI 需要支持 `exec resume`、`--output-schema` 和账号可用的模型。
 
 在克隆或解压后的 RSI 根目录运行以下命令。保留隐藏的 `.agents/` 目录。
 
@@ -35,9 +37,20 @@ rsi --doctor
 - **登录**。在运行 RSI 的同一 Linux 用户下执行 `codex login`、`codex login status`。需要可挂载的 `$CODEX_HOME/auth.json`，默认在 `~/.codex/`。只有系统密钥环中的登录状态不够。不要把账号文件放进仓库、任务或模型配置。
 - **隔离**。优先使用原生 Codex 可执行文件，并保留其配套的 `codex-resources`。若使用包装脚本，确认隔离探测 `codex-sandbox` 通过。系统提供的 `bwrap` 和 CLI 自带的版本均可使用。检查受限时请更换为支持所需隔离的 Linux 环境。
 - **自定义安装**。用 `PYTHON=/path/to/python3 bash install.sh --prefix "$HOME/tools"` 选择解释器与前缀，再使用 `"$HOME/tools/bin/rsi"`。更新时再次运行安装器，旧版本和运行目录会保留。若已有无关的同名文件，请换用独立前缀。
-- **源码方式**。可以跳过安装，把下文的 `rsi` 替换为 `python3 /path/to/RSI/rsi.py`。安装与源码方式使用同一入口。原生 Windows 不支持角色隔离。
+- **源码方式**。可以跳过安装，把下文的 `rsi` 替换为 `python3 /path/to/RSI/rsi.py`。安装与源码方式使用同一入口。Windows 使用原生 Codex 沙箱和角色各自的输入副本，隔离能力与 Linux 的命名空间有差异。
 
 ## 运行第一个任务
+
+新任务没有指定执行方式时，RSI 在启动角色前询问，列出本机已有的 `remote` 技能。可以选择本地验收、SSH 远端、已有技能、自有工具或本机 Ascend 八卡。非交互启动须显式选择，恢复时沿用原配置。
+
+```sh
+# 根据本机 remote 技能，选择已授权的目标
+rsi task.json --repo "$REPO" --remote-skill remote
+# 已配置 SSH 别名时，可直接指定。容器可选
+rsi task.json --repo "$REPO" --ssh-host "$SSH_ALIAS" --container "$CONTAINER" --remote-device npu
+```
+
+SSH 模式在本地开发，由控制器提交远程验收并取回证据。设备、账号和容器由运行者提供。需要排队或加载环境时，请先阅读[远程工具协议与技能模板](docs/remote.md)。
 
 以下示例创建一个临时 Git 项目，写入初始提交后开始一次真实角色调用流程。需要可访问模型的网络和已登录账号，可能产生模型用量。只想检查环境时，执行到 `--doctor` 即可。
 
@@ -56,7 +69,7 @@ cat > "$DEMO/task.json" <<'JSON'
 }
 JSON
 rsi --doctor --repo "$REPO" --runs "$RUNS"
-rsi "$DEMO/task.json" --repo "$REPO" --runs "$RUNS" --rounds 5
+rsi "$DEMO/task.json" --backend local --repo "$REPO" --runs "$RUNS" --rounds 5
 ```
 
 使用现有项目时，把 `--repo` 指向本地仓库根目录，按 [任务模板](task.example.json) 只填 `requirement` 非空字符串。程序以启动时的 Git HEAD 为基线，未提交的更改不进入副本。当前支持普通文件和可执行文件，不支持符号链接和子模块。目标项目本身的依赖由运行者准备。
@@ -83,9 +96,9 @@ rsi "$DEMO/task.json" --repo "$REPO" --runs "$RUNS" --rounds 5
 
 ```bash
 rsi --doctor --config config.json --json
-rsi task.json --repo "$REPO" --runs "$RUNS" --config config.json
+rsi task.json --backend local --repo "$REPO" --runs "$RUNS" --config config.json
 # 如果三方统一使用同一模型，也可以直接指定
-rsi task.json --repo "$REPO" --runs "$RUNS" --model your-model --effort high
+rsi task.json --backend local --repo "$REPO" --runs "$RUNS" --model your-model --effort high
 ```
 
 `--doctor` 检查本机登录、CLI 能力和隔离后的可执行性，打印解析出的角色配置。它不会发送模型请求，也不能确认远端模型权限、配额或网络连通性。实际调用不会静默切换模型。每次角色调用的最终配置记在 `controller/logs/<调用编号>/model.json`。
@@ -143,7 +156,7 @@ rsi --resume "$RUN" --rounds 10
 
 ## Ascend 八卡训练
 
-在已分配设备的单机 Linux 容器内运行。容器名称、SSH 地址、训练资产和工作目录由使用者决定。RSI 不登录主机、不申请设备、不自动安装驱动。启用 `--backend ascend` 后，只有 Developer 通过 `/npu.py` 发起设备作业。
+在已分配设备的单机 Linux 容器内运行。容器名称、SSH 地址、训练资产和工作目录由使用者决定。本机八卡模式无需 SSH，不申请设备或安装驱动。启用 `--backend ascend` 后，只有 Developer 通过 `/npu.py` 发起设备作业。
 
 1. 在受控容器内以 root 启动，具备 `unshare`、`mount`、`chroot`、`libseccomp.so.2` 以及所需的挂载和网络命名空间权限。只对可信代码开放训练环境。
 2. 安装匹配的驱动、CANN、PyTorch 和 torch_npu，加载 CANN 环境并设置 `ASCEND_HOME_PATH`。保留标准驱动路径 `/usr/local/Ascend/driver`。Python 环境、输入与运行目录都放在 `/tmp` 之外。

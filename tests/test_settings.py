@@ -28,7 +28,7 @@ class Options(unittest.TestCase):
         data = dict(model="base-v1", effort="medium", roles={"reviewer": {"effort": "high"},
                                                             "leader": {"model": "plan"}})
         flow.save(self.cfg, data)
-        profile = rsi.runtime_options(self.args("task.json", "--config", self.cfg))
+        profile = rsi.runtime_options(self.args("task.json", "--config", self.cfg, "--backend", "local"))
         self.assertEqual(profile["roles"]["developer"], {"model": "base-v1", "effort": "medium"})
         self.assertEqual(profile["roles"]["reviewer"]["effort"], "high")
         self.assertEqual(profile["roles"]["leader"]["model"], "plan")
@@ -71,7 +71,7 @@ class Options(unittest.TestCase):
         directory = self.base / "output"
         with patch("doctor.check", return_value=[dict(level="error", name="cli", message="missing")]), \
                 patch("rsi.Codex") as codex:
-            self.assertEqual(rsi.execute(self.args("task.json", "--runs", directory)), 2)
+            self.assertEqual(rsi.execute(self.args("task.json", "--runs", directory, "--backend", "local")), 2)
         self.assertFalse(directory.exists())
         codex.assert_not_called()
 
@@ -83,7 +83,7 @@ class Options(unittest.TestCase):
         self.assertTrue(check.call_args.kwargs["ascend"])
         self.assertEqual(json.loads(stream.getvalue())["backend"], "ascend")
 
-    @unittest.skipUnless(sys.platform == "linux", "Linux file lock")
+    @unittest.skipUnless(sys.platform in ("linux", "win32"), "supported file lock")
     def test_lock_and_offline_export(self):
         with rsi.run_lock(self.base), self.assertRaisesRegex(ValueError, "already using"):
             with rsi.run_lock(self.base):

@@ -76,7 +76,8 @@ def verification_runs(path, offset, record):
                 checks[key] = dict(status=item["status"], seconds=item["seconds"])
                 if valid_seconds(item.get("started_at")):
                     checks[key]["started_at"] = item["started_at"]
-        yield dict(started_at=row["started_at"], seconds=row["seconds"], status=row["status"], checks=checks)
+        yield dict(started_at=row["started_at"], seconds=row["seconds"], status=row["status"], checks=checks,
+                   **({"backend": "ssh"} if row.get("backend") == "ssh" else {}))
 
 
 class Stage:
@@ -230,7 +231,8 @@ def render(data):
             for i, run in enumerate(runs, 1):
                 checks = [f"{key} {duration(v['seconds'])}" + ("" if v["status"] == "passed" else f" ({v['status']})")
                           for key, v in run["checks"].items()]
-                lines.append(f"      验收 #{i} {run['status']}  {duration(run['seconds'])}  | " + " · ".join(checks))
+                where = "SSH " if run.get("backend") == "ssh" else ""
+                lines.append(f"      {where}验收 #{i} {run['status']}  {duration(run['seconds'])}  | " + " · ".join(checks))
     if data["roles"]:
         lines.append("  角色调用  " + " · ".join(f"{r.title()} {duration(v)}" for r, v in data["roles"].items()))
     lines.append(f"  控制器 {duration(data['controller_seconds'])}（含初始化 {duration(data['setup_seconds'])}"
