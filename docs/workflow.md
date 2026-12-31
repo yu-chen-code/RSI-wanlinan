@@ -8,16 +8,16 @@
 | --- | --- | --- |
 | `analyze` · Leader | 固定的原始目标 | 提炼需求编号、描述、文字验收条件和约束，初始 `sources` 为空。保留明确约束，避免将参考背景、示例或估算自行升级为硬性要求 |
 | `design → design_review → plan` | 可选的首轮方案检视或返工时触发的方案复审 | Developer 提交路线，Reviewer 找出风险和反例，Leader 确定方案、共享路径和回退策略 |
-| `develop` · Developer | 本轮任务、历史回归项、累计约束、上次结果及持续保留的项目副本 | 代码、验收计划与脚本、配置、实测证据和简报。全部自测通过后送审，有未解阻塞时用 `blocked` 请求 Leader 裁决 |
+| `develop` · Developer | 本轮任务、历史回归项、累计约束、上次结果及持续保留的项目副本 | 代码、验收计划与脚本、配置、实测证据和必要说明。全部自测通过后送审，有未解阻塞时用 `blocked` 请求 Leader 裁决 |
 | `triage` · Leader（仅阻塞时） | 原始目标、部分交付快照及阻塞依据 | 将仍可推进的工作发回 Developer，或明确所需外部条件后暂停。尝试次数耗尽时转入下一轮方案复审 |
 | `review` · Reviewer | 原始目标、正式验收条件、基线、候选项目、补丁、验收计划、脚本、配置与历史问题 | 独立检视实现、项目测试和验收方法，报告触发条件、位置、依据、影响和建议。零意见也交回 Leader |
-| `decide` · Leader | 原始目标、全部有效需求、完整交付快照和代码意见 | 独立检视验收，逐条裁决代码意见，决定局部修复、完整返工、方案复审或交付 |
+| `decide` · Leader | 原始目标、正式条件与审查文件的路径、当前代码及原始验收证据 | 独立检视验收，逐条裁决代码意见，决定局部修复、完整返工、方案复审或交付 |
 
 首次分析固定产品要求。开发后执行 `review → decide`。局部修复在本轮增加 `attempt`，保留原候选，Reviewer 可重点检视增量。增量复核通过后还要在同一候选上进行完整终审。每次返工都复验产品要求。重复根因、未减少的阻塞和共享接口变化等风险会触发方案复审。
 
-Developer 的 `work` 包含开放缺陷、验收缺口、设计指引及复审原因。`attempt` 是本轮尝试编号。`round` 和 `objective` 给出轮次与固定目标，`requirements` 是本轮需求，`regression_requirements` 列出历史回归编号，`constraints` 为累计约束。`previous_result` 首次调用为 `null`，后续包含上次报告和工作区位置，阻塞裁决后还包含 `previous_result.triage`。完整需求可查 `public/requirements_registry.json`。被拒绝的意见保留在裁决记录里，Developer 不接收原始检视报告。
+Developer 的 `work` 包含开放缺陷、验收缺口、设计指引及复审原因。`attempt` 是本轮尝试编号。`round` 和 `objective` 给出轮次与固定目标，`requirements` 是本轮需求，`regression_requirements` 列出历史回归编号，`constraints` 为累计约束。`previous_result` 首次调用为 `null`，后续包含上次状态、工作区位置及按需提供的说明，阻塞裁决后还包含 `previous_result.triage`。完整需求可查 `public/requirements_registry.json`。被拒绝的意见保留在裁决记录里，Developer 不接收原始检视报告。
 
-Python 控制器负责角色调度、隔离、保存状态、检查交付格式和导出结果。Developer 交回 `status` 与 `report`。控制器在 `passed` 时按 `acceptance/plan.json` 核实版本、日志和断言，为每个有效编号生成一条结果和对应证据路径。正式任务的验收脚本由 Developer 编写和执行。Leader 核查脚本与实测结果，控制器不另行执行项目验收。
+Python 控制器负责角色调度、隔离、保存状态、检查交付格式和导出结果。正常通过时 Developer 提交 `{"status":"passed","report":null}`，需要说明已知限制时才填写 `report`。阻塞时必须写明原因和证据。控制器在 `passed` 时按 `acceptance/plan.json` 核实版本、日志和断言，为每个有效编号生成一条结果和对应证据路径。正式任务的验收脚本由 Developer 编写和执行。Leader 核查脚本与实测结果，控制器不另行执行项目验收。
 
 ### Reviewer 如何独立检视
 
@@ -30,6 +30,8 @@ Reviewer 先根据原始目标、正式验收条件和源码推导反例，再�
 部署时请完整复制 `.agents/skills/rsi-reviewer/` 及其子目录。控制器将主规则写入 Reviewer 的指令，并在其只读技能目录中提供专题资料和工具。无需在容器内全局安装该技能，Leader 和 Developer 不会收到它。
 
 ### Leader 如何检视验收
+
+在 `triage` 和 `decide` 阶段，Leader 通过 `requirements_path` 读取正式需求清单，通过 `development_path` 读取本次状态与必要说明。在 `decide` 阶段还需通过 `review_path` 读取 `review.json`，通过 `results_path` 读取本次验收的 `results.json` 并核对同目录的原始日志。控制器在本地校验这些引用文件的摘要，防止中断后复用与当前输入不符的答复。
 
 即使 Reviewer 没有意见，Leader 也须重新对照原始目标，检查需求是否遗漏、验收断言是否有效、基线和配置是否可比、观测范围与原始证据能否支持结论。可只读复算关键数据。裁决写入当轮 `decision.json`。
 
@@ -54,7 +56,7 @@ Developer 先自行排查、修复并重测。源码缺少必要能力或拒绝�
 | --- | --- |
 | `public/` | 三方只读无 Git 元数据的 `baseline/`、原始目标 `objective.json` 和正式验收条件 `requirements_registry.json`。仅 Leader 和 Developer 可读 `resources.json` |
 | `inbox/request.json` | 当前角色只读，控制器为每次调用写入 |
-| `inbox/delivery/` | Reviewer 只读 `project/`（含项目测试）、`candidate.patch`、`incremental.patch`、`acceptance/plan.json`、`acceptance/scripts/` 和 `acceptance/configs/`。Leader 在 `triage` 读取部分交付快照，在 `decide` 读取完整交付快照及 `review.json` |
+| `inbox/delivery/` | Reviewer 只读 `project/`（含项目测试）、`candidate.patch`、`incremental.patch`、`acceptance/plan.json`、`acceptance/scripts/` 和 `acceptance/configs/`。Leader 在 `triage` 读取阻塞说明和部分交付物，在 `decide` 读取候选、验收输入、当前检查日志、`results.json`、开发状态与 `review.json`。两种交接都排除 Developer 任务书及其上轮报告 |
 | `memory/`、`outbox/` | 各自私有可写。角色可保存笔记，控制器将角色的结构化回复存入对应 `outbox/` |
 | `workspace/project/` | 仅 Developer 可修改项目文件，`.git` 只读。其他角色通过快照检视 |
 | `acceptance/`、`experiments/round-NNN/attempt-NNN/` | 仅 Developer 可访问这些工作目录。送审时控制器复制验收计划、脚本和配置供 Reviewer 和 Leader 检视，实测证据只交给 Leader |
@@ -108,7 +110,7 @@ $RUN/
 │   └── evidence/                     当次已有的实测证据
 ├── deliveries/round-001/             本轮最新候选及其审查记录
 │   ├── requirements.json             本轮需求、回归项、约束和上次结果
-│   ├── development.json              Developer 的开发报告与逐项自测记录
+│   ├── development.json              状态、按需提供的说明和控制器归档的逐项结果
 │   ├── review.json                   Reviewer 的独立检视报告和代码意见
 │   ├── decision.json                 Leader 的验收结论、逐条裁决和下轮要求
 │   ├── candidate.patch               送审时相对初始 HEAD 的累计补丁
@@ -119,7 +121,6 @@ $RUN/
 │   │   ├── scripts/                  Developer 编写的验收脚本
 │   │   └── configs/                  验收脚本使用的配置
 │   └── evidence/
-│       ├── self-test.md              自动生成的验收报告
 │       └── attempt-001/              results.json 和检查日志
 └── final/                            完整终审并通过验收后导出
     ├── findings.json                 最终缺陷台账
@@ -129,6 +130,7 @@ $RUN/
     ├── project/                      最终项目快照
     ├── acceptance/                   最终验收脚本和配置
     ├── evidence/                     最后一轮交付的证据
+    │   └── self-test.md              仅在导出时根据通过验收的候选生成
     └── review_history/round-001/     送审记录和可选的增量检视记录
         ├── revisions/attempt-001/    同轮局部修复前的审查与裁决
         └── attempt-001/              每次阻塞另存对应的 3 个 JSON
@@ -136,7 +138,7 @@ $RUN/
 
 历史材料的数量随方案复审、尝试次数和阻塞次数变化。仓库案例只供阅读与复核，未包含恢复运行所需的全部文件。
 
-`development.json` 中的证据路径相对于 Developer 工作目录。查看交付快照时，将 `experiments/round-001/` 前缀替换为同轮的 `evidence/`。完整作业日志保留在 `controller/jobs/`。RSI 不会自动修改源仓库、提交或推送。对于非空补丁，可先在与基线一致的干净仓库中检查能否应用。
+归档 `development.json` 中的证据路径相对于 Developer 工作目录。给 Leader 的同名文件只保留状态和必要说明，逐项检查直接核对 `results.json` 与原始日志。查看交付快照时，将 `experiments/round-001/` 前缀替换为同轮的 `evidence/`。完整作业日志保留在 `controller/jobs/`。RSI 不会自动修改源仓库、提交或推送。对于非空补丁，可先在与基线一致的干净仓库中检查能否应用。
 
 ```sh
 git -C "$REPO" apply --check "$RUN/final/accepted.patch"

@@ -111,12 +111,20 @@ class Workflow(unittest.TestCase):
             report["rechecks"] = [dict(id=k, passed=True, evidence="rechecked") for k in request["recheck_ids"]]
             return report
         self.assertEqual(root.name, "leader")
-        self.assertEqual(read(delivery / "requirements.json"), self.requests[-1])
-        result = read(delivery / "development.json")
+        self.assertFalse((delivery / "requirements.json").exists())
+        self.assertFalse((delivery / "evidence/self-test.md").exists())
+        self.assertFalse({"previous_result", "development", "review", "requirements",
+                          "regression_requirements"}.intersection(request))
+        self.assertEqual(request["requirements_path"], "public/requirements_registry.json")
+        self.assertEqual(request["development_path"], "inbox/delivery/development.json")
+        result = read(root / request["development_path"])
+        self.assertNotIn("checks", result)
         if stage == "triage":
             self.assertEqual((root / "memory/private.md").read_text(), "leader private note")
             self.assertEqual(request["delivery"], "inbox/delivery/")
             self.assertEqual(result["status"], "blocked")
+            self.assertTrue(result["report"])
+            self.assertNotIn(result["report"], json.dumps(request))
             self.assertTrue((delivery / "evidence").is_dir())
             self.assertFalse((delivery / "review.json").exists())
             return self.triage(delivery, request)
@@ -125,11 +133,14 @@ class Workflow(unittest.TestCase):
         self.assertTrue(any(path.is_file() for path in (delivery / "evidence").rglob("*")))
         self.assertEqual(stage, "decide")
         self.assertEqual((root / "memory/private.md").read_text(), "leader private note")
-        self.assertEqual(request["review"], read(delivery / "review.json"))
-        answer = self.decide(request["review"])
+        self.assertEqual(request["review_path"], "inbox/delivery/review.json")
+        self.assertTrue(read(root / request["results_path"])["complete"])
+        review_data = read(root / request["review_path"])
+        answer = self.decide(review_data)
         answer["resolutions"] = [dict(id=c["id"], verified=True, test_ids=["unit"], reason="checked")
-                                 for c in request["review"]["rechecks"]]
-        answer.setdefault("acceptance_review", audit(*(c["id"] for c in result["checks"])))
+                                 for c in review_data["rechecks"]]
+        registry = read(self.out / request["requirements_path"])
+        answer.setdefault("acceptance_review", audit(*(c["id"] for c in registry)))
         return answer
 
     def develop(self, root, request):
@@ -148,13 +159,21 @@ class Workflow(unittest.TestCase):
                       assertions=verification.assertions(check, log))
         flow.save(out / "results.json", dict(revision=verification.fingerprint(root), checks={"unit": record},
                                              complete=True))
-        return dict(report="developed", status="passed")
+        return dict(status="passed")
 
     def inspect(self, delivery):
         return review()
 
     def decide(self, report):
         return decide()
+
+    def test_development_notes_are_optional_only_on_success(self):
+        for answer in (dict(status="passed"), dict(status="passed", report=None)):
+            self.assertEqual(flow.validate_reply("develop", answer), {"status": "passed"})
+        for answer in (dict(status="blocked"), dict(status="blocked", report=None),
+                       dict(status="blocked", report="  "), dict(status="passed", report=123)):
+            with self.subTest(answer=answer), self.assertRaises(ValueError):
+                flow.validate_reply("develop", answer)
 
     def test_resumed_review_sees_frozen_tests_and_acceptance_without_developer_context(self):
         develop = self.develop
@@ -186,7 +205,41 @@ class Workflow(unittest.TestCase):
         for path in inbox.rglob("*"):
             if path.is_file():
                 self.assertNotIn(b"developer-private-summary", path.read_bytes())
+        self.assertIn("developer-private-summary", (self.out / "final/evidence/self-test.md").read_text(encoding="utf-8"))
         self.assertFalse(self.marker.exists())
+
+    def test_changed_review_cannot_reuse_a_pending_verdict(self):
+        with patch("convergence.decide", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.start()
+        self.assertEqual(read(self.state)["stage"], "decide")
+        review_path = self.out / "deliveries/round-001/review.json"
+        flow.save(review_path, dict(read(review_path), report="different review"))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            flow.resume(self.out, self.ask, 1)
+        self.assertFalse((self.out / "final").exists())
+        self.assertEqual(flow.resume(self.out, self.ask, 1), 0)
+        self.assertEqual(self.calls, ["analyze", "develop", "review", "decide", "decide"])
+
+    def test_pending_verdict_can_resume_with_the_same_referenced_inputs(self):
+        with patch("convergence.decide", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.start()
+        self.assertEqual(flow.resume(self.out, None, 1), 0)
+        self.assertEqual(self.calls, ["analyze", "develop", "review", "decide"])
+
+    def test_final_report_can_retry_offline_without_rerunning_roles(self):
+        with patch("verification.report", side_effect=OSError(errno.ENOSPC, "No space")):
+            with self.assertRaises(OSError):
+                self.start()
+        self.assertEqual(read(self.state)["stage"], "export")
+        self.assertFalse((self.out / "final").exists())
+        self.assertEqual(flow.resume(self.out, None, 1), 0)
+        self.assertTrue((self.out / "final/evidence/self-test.md").is_file())
+        self.assertEqual(self.calls, ["analyze", "develop", "review", "decide"])
+        (self.out / "final/evidence/self-test.md").unlink()
+        with self.assertRaises((OSError, ValueError)):
+            flow.check_final(self.out, "round-001")
 
     def test_no_findings_still_requires_leader_and_never_executes_developer_scripts(self):
         self.start()
@@ -202,6 +255,9 @@ class Workflow(unittest.TestCase):
         self.assertEqual((final / "project/value").read_text(), "1")
         self.assertTrue((final / "acceptance/scripts/check.py").is_file())
         self.assertTrue((final / "summary.md").is_file())
+        self.assertNotIn("report", read(final / "review_history/round-001/development.json"))
+        self.assertIn("unit.log", (final / "evidence/self-test.md").read_text(encoding="utf-8"))
+        self.assertFalse((self.out / "deliveries/round-001/evidence/self-test.md").exists())
         self.assertFalse(list(final.rglob("private.md")))
         self.git("apply", str(final / "accepted.patch"))
         self.assertEqual((self.repo / "value").read_text(), "1")

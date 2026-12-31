@@ -35,12 +35,17 @@ def fake_codex(root, call, args):
                                            assertions=[dict(requirement="1", line="checked")])])
         (root / "acceptance/plan.json").write_text(json.dumps(plan))
         subprocess.run([sys.executable, "-I", "-B", str(runner)], cwd=root, check=True, capture_output=True)
-        answer = dict(status="passed", report="developed")
+        answer = dict(status="passed", report=None)
     elif root.name == "reviewer":
-        answer = dict(report="reviewed", findings=[], rechecks=[], scope_changed=False)
-    elif "review" not in request:
+        answer = dict(report="review-body-sentinel", findings=[], rechecks=[], scope_changed=False)
+    elif "review_path" not in request:
         answer = dict(requirements=[dict(req, id="1")], constraints=[])
     else:
+        assert "review" not in request and "review-body-sentinel" not in prompt
+        assert json.loads((root / request["review_path"]).read_text())["report"] == "review-body-sentinel"
+        assert json.loads((root / request["results_path"]).read_text())["complete"]
+        assert json.loads((root / request["development_path"]).read_text()) == {"status": "passed"}
+        assert not (root / "inbox/delivery/requirements.json").exists()
         checks = [dict(id="1", passed=number == 2, evidence="unit.log")]
         audit = dict(objective_covered=True, summary="checked", checks=checks)
         answer = dict(action="complete" if number == 2 else "revise", summary="decided",

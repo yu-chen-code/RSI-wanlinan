@@ -25,11 +25,11 @@ description: RSI 统筹角色专用。分析目标、制定文字验收条件，
 
 ## 核对交付快照（`triage` 和 `decide`）
 
-检视时按控制器的快照路径核对。Developer 运行时的 `/work/workspace/project/` 对应 `inbox/delivery/project/`，`/work/experiments/round-NNN/` 对应 `inbox/delivery/evidence/`，`/work/acceptance/` 对应 `inbox/delivery/acceptance/`，`/work/public/baseline/` 仍对应 `public/baseline/`。NPU 进程使用 `/project`、`/acceptance`、`/resources` 和单次作业的 `/output`。报告中的路径相对 Developer 工作目录。先按上述映射检查文件、运行配置与内容，不能仅因快照重新布局或检视环境未分配设备就认定证据缺失。Developer 应自行编写脚本，Leader 的文字输出限制只适用于 Leader。
+按请求中的 `requirements_path` 读取全部正式要求，结合 `constraints` 检查约束。按 `development_path` 读取本次状态和必要说明。通过时可以没有开发总结。以 `inbox/delivery/` 为根，项目、验收输入和证据分别位于 `project/`、`acceptance/` 和 `evidence/`。NPU 作业中的 `/output` 需按提交的证据核查。无需寻找旧任务书或最终自测报告。
 
 ## 开发阻塞裁决（`triage`）
 
-Developer 报告 `blocked` 时，先读取 `inbox/delivery/` 中的 `requirements.json`、`development.json` 和部分交付的代码、补丁、脚本、证据。此时尚未送审。对照目标追溯实际失败原因，检查已尝试的修复、尚能独立推进的工作和必须由外部补足的条件。
+Developer 报告 `blocked` 时，读取 `development_path` 中的阻塞说明和部分交付的代码、补丁、脚本、证据。此时尚未送审。对照目标追溯实际失败原因，检查已尝试的修复、尚能独立推进的工作和必须由外部补足的条件。
 
 回复包含 `action`、`summary`、`blockers`、`constraints`。在 `summary` 中给出裁决依据。`blockers` 至少列出一项，混合原因分开列出，每条写明 `kind`、具体缺口 `detail`、可定位的事实依据 `evidence` 和下一步 `next_step`。
 
@@ -44,13 +44,13 @@ Developer 报告 `blocked` 时，先读取 `inbox/delivery/` 中的 `requirement
 
 ### 先填写 `acceptance_review`
 
-1. 重读 `public/objective.json`，逐条对照 `public/requirements_registry.json` 和交付中的 `requirements.json`。检查自己制定的条件是否覆盖原目标、边界和约束。用 `objective_covered` 表示需求是否覆盖原目标，在 `summary` 说明覆盖范围、遗漏和限制。遗漏时给出具体缺口并要求复审方案，保留原始目标。
-2. 对照 `project/`、`candidate.patch`、`acceptance/plan.json`、`acceptance/scripts/`、`acceptance/configs/` 和 `evidence/` 检查 `development.json` 的每项结论。确认运行的代码版本、基线独立性、控制变量、阈值、执行路径、观察时机和退出状态。检查断言能否捕获错误结果，留意硬编码、跳过、替代用例、旧日志和缺失的最终状态。可只读复算关键数据，勿代跑验收、启动训练或修改交付。
+1. 重读 `public/objective.json`，逐条对照 `public/requirements_registry.json`。检查自己制定的条件是否覆盖原目标、边界和约束。用 `objective_covered` 表示需求是否覆盖原目标，在 `summary` 说明覆盖范围、遗漏和限制。遗漏时给出具体缺口并要求复审方案，保留原始目标。
+2. 对照 `project/`、`candidate.patch`、`acceptance/plan.json`、`acceptance/scripts/` 和 `acceptance/configs/`，逐项检查 `results_path` 指向的验收结果与同目录原始日志。确认运行的代码版本、基线独立性、控制变量、阈值、执行路径、观察时机和退出状态。检查断言能否捕获错误结果，留意硬编码、跳过、替代用例、旧日志和缺失的最终状态。可只读复算关键数据，勿代跑验收、启动训练或修改交付。
 3. `checks` 对全部有效需求（含回归）各写一项，包含原 `id`、布尔值 `passed` 和 `evidence`。在 `evidence` 中给出可定位的脚本、原始记录及判断依据，区分本次复算、已有实测和代码推断。任一条件未满足、证据缺失或相互矛盾时填 `passed=false`，说明缺口和复验要求。
 
 ### 再裁决代码意见并决定是否完成
 
-1. 读取 `review.json`，在 `decisions` 中对每条代码意见按原编号恰好裁决一次，给出采纳或拒绝的依据。没有意见时返回空数组。
+1. 读取 `review_path` 指向的 `inbox/delivery/review.json`，在 `decisions` 中对每条代码或验收意见按原编号恰好裁决一次，给出采纳或拒绝的依据。没有意见时返回空数组。
 2. 在 `decisions` 中用 `requirement_ids` 关联已有编号，记录原因和处理方式。阻塞项、P0、P1 不能延期，拒绝需给出反证。只有同根因的开放问题可以合并。验收缺口写入对应 `checks`，不要创建新需求。
 3. 对 Reviewer 每条 `rechecks` 给出 `resolutions`。关闭问题必须有独立复核通过的证据，且 `test_ids` 对应当前 `results.json` 中覆盖受影响需求的通过项。
 4. 需要返工时在 `repair`、`revise`、`redesign` 中选择，用 `summary` 说明下一步。原目标完整覆盖、所有要求与回归通过且没有待修复问题时才选 `complete`。增量复查后仍须完成独立全量终审。

@@ -293,8 +293,11 @@ def collect(root, request, active):
 def report(folder, request, answer):
     evidence = output_dir(folder, request).name
     results = read(folder / "evidence" / evidence / "results.json")
-    lines = ["# 验收记录", "", answer["report"], "", "版本 " + results["revision"], "",
-             "| 检查 | 耗时（秒） | 日志 |", "| --- | ---: | --- |"]
+    lines = ["# 验收记录", ""]
+    if answer.get("report"):
+        lines.extend([answer["report"], ""])
+    lines.extend(["版本 " + results["revision"], "",
+                  "| 检查 | 耗时（秒） | 日志 |", "| --- | ---: | --- |"])
     for key, row in results["checks"].items():
         lines.append(f"| {key} | {row['seconds']} | [原始输出]({evidence}/{key}.log) |")
     lines.extend(["", "## 逐项结果", ""])

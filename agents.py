@@ -32,9 +32,11 @@ POLICY = {
 {"requirement":"R1","metric":"loss","op":"le","value":0.02}。按 public/requirements_registry.json 覆盖全部有效 ID。
 检查支持 type=python 或 pytest、args、depends_on、timeout 秒、exclusive=true 独占。性能测量使用独占。
 在 /work 运行 python /verify.py --jobs 2，可用 --only 检查ID 定向调试。检查失败先自行修复。
-最后一次改动后执行完整计划，使用 --resume 可复用本次未变化的通过项。报告和 checks 由程序生成。
-仅提交 status 与简短 report，说明修改和剩余限制。全部通过才可 passed，真正阻塞用 blocked 说明证据及下一步。""",
-    "triage": "裁决阻塞，保留固定产品要求。只用 summary 和 blockers 指明修复方向，constraints 仅列新增约束。"
+最后一次改动后执行完整计划，使用 --resume 可复用本次未变化的通过项。程序记录结果，最终交付时生成报告。
+全部通过才可提交 {"status":"passed","report":null}。仅在有必要说明的限制或设计取舍时填写 report。
+真正阻塞用 blocked，report 必须写明阻塞、尝试、证据和下一步。""",
+    "triage": "从 development_path 读取当前阻塞说明，按 requirements_path 核对正式条件和已有证据。"
+              "裁决阻塞，保留固定产品要求。只用 summary 和 blockers 指明修复方向，constraints 仅列新增约束。"
               "有可执行工作就 continue，仅全部依赖外部资源或信息时 pause。",
     "review": """对照 public/objective.json 和 public/requirements_registry.json 的正式验收条件独立检视。
 先检查项目源码、项目测试和补丁并构造反例，再审查 inbox/delivery/acceptance/ 下的 plan.json、scripts/、configs/。
@@ -44,7 +46,8 @@ incremental 重点检查 incremental.patch、changed_files 和受影响调用链
 逐条复核 recheck_ids，给出证据和是否已解决。若影响扩展到共享接口或新路径，标记 scope_changed。
 每项新发现标注 severity、blocking、origin、稳定的 root_cause（同类缺陷沿用标识）和可执行的最小复现规格。
 静默错误必须阻塞。只读检视验收材料，不运行交付脚本，不索取开发对话、报告、自测结论或原始日志。""",
-    "decide": """对所有产品要求逐项独立核查，含历史回归。检查实际代码、计划断言、当前日志和输入控制。
+    "decide": """读取 requirements_path、development_path、results_path 和 review_path 指向的文件。
+对所有产品要求逐项独立核查，含历史回归。检查实际代码、计划断言、当前验收结果、日志和输入控制。
 给每条新意见 decisions 指定 action、关联 requirement_ids、reason（含修复方案），非合并用 merge_into="-"。
 merge 只能指向同根因的开放编号。P0、P1 和阻塞项不可 defer，reject 需给出反证。
 对每条 rechecks 给出 resolutions，verified=true 须引用本次 results.json 中相关 test_ids 和依据。

@@ -42,7 +42,7 @@ SCHEMAS = {
     "design_review": obj(risks=many(STR), counterexamples=many(STR), recommendation=STR),
     "plan": obj(strategy=choice("proceed", "redesign", "restrict", "revert", "split", "pause"),
                 guidance=STR, public_paths=many(STR)),
-    "develop": obj(status=choice("passed", "blocked"), report=STR),
+    "develop": obj(status=choice("passed", "blocked"), report=dict(type=["string", "null"])),
     "review": obj(report=STR, scope_changed=BOOL,
                   findings=many(obj(**FINDING["properties"], severity=choice("P0", "P1", "P2", "P3"),
                                     blocking=BOOL, root_cause=STR, origin=choice("existing", "new", "regression"),
@@ -58,6 +58,10 @@ SCHEMAS = {
 
 def validate(value, schema, key="response"):
     kind = schema["type"]
+    if kind == ["string", "null"]:
+        if value is None:
+            return
+        kind = "string"
     if kind == "object" and type(value) is dict and value.keys() == schema["properties"].keys():
         for k, spec in schema["properties"].items():
             validate(value[k], spec, f"{key}.{k}")
@@ -70,6 +74,18 @@ def validate(value, schema, key="response"):
         return
     else:
         raise ValueError(f"Invalid {key}, expected {kind}")
+
+
+def validate_reply(stage, answer):
+    # Strict CLI schemas use null for an absent note. Store only meaningful fields.
+    if stage == "develop" and isinstance(answer, dict):
+        answer = {"report": None, **answer}
+    validate(answer, SCHEMAS[stage])
+    if stage == "develop" and answer["report"] is None:
+        if answer["status"] == "blocked":
+            raise ValueError("A blocked submission needs a report with evidence and next steps")
+        del answer["report"]
+    return answer
 
 
 def ids(rows):
@@ -164,10 +180,40 @@ def snapshot(dev, folder, state, request, answer):
     if passed:
         attempt = verification.output_dir(dev, request)
         shutil.copytree(attempt, folder / "evidence" / attempt.name)
-        verification.report(folder, request, answer)
     else:
         shutil.copytree(evidence, folder / "evidence")
     save(folder / "development.json", answer)
+
+
+def copy_delivery(folder, delivery, stage, attempt):
+    """Build a read-only handoff without the Developer's request or earlier verdicts."""
+    delivery.mkdir()
+    shutil.copytree(folder / "project", delivery / "project")
+    shutil.copyfile(folder / "candidate.patch", delivery / "candidate.patch")
+    copy_acceptance(folder / "acceptance", delivery / "acceptance", include_plan=stage != "triage")
+    if stage != "triage":
+        shutil.copyfile(folder / "incremental.patch", delivery / "incremental.patch")
+    if stage == "review":
+        return
+    # The archive retains generated checks. Leader uses the actual results and logs.
+    development = load(folder / "development.json")
+    save(delivery / "development.json", {k: development[k] for k in ("status", "report") if k in development})
+    if stage == "triage":
+        shutil.copytree(folder / "evidence", delivery / "evidence")
+    else:
+        evidence = Path("evidence") / f"attempt-{attempt:03d}"
+        shutil.copytree(folder / evidence, delivery / evidence)
+        shutil.copyfile(folder / "review.json", delivery / "review.json")
+
+
+def leader_files(stage, attempt):
+    """Role-relative references. The canonical requirements are mounted from public/."""
+    files = dict(requirements_path="public/requirements_registry.json",
+                 development_path="inbox/delivery/development.json")
+    if stage == "decide":
+        files.update(review_path="inbox/delivery/review.json",
+                     results_path=f"inbox/delivery/evidence/attempt-{attempt:03d}/results.json")
+    return files
 
 
 def upgrade_checkpoint(out, state):
@@ -272,7 +318,10 @@ def check_final(out, number):
     for name in ("project", "acceptance", "acceptance/scripts", "acceptance/configs",
                  "evidence", "review_history", f"review_history/{number}"):
         check_directory(final / name)
-    for name in ("accepted.patch", "summary.md", f"review_history/{number}/decision.json"):
+    files = ["accepted.patch", "summary.md", f"review_history/{number}/decision.json"]
+    if (out / "deliveries" / number / "acceptance/plan.json").is_file():
+        files.append("evidence/self-test.md")
+    for name in files:
         if not stat.S_ISREG((final / name).lstat().st_mode):
             raise ValueError("Invalid final export")
     decision = load(final / "review_history" / number / "decision.json")
@@ -291,6 +340,9 @@ def _publish(out, folder, summary):
     tmp.mkdir()
     for item in ("project", "acceptance", "evidence"):
         shutil.copytree(folder / item, tmp / item)
+    # Legacy approved exports may predate verification plans.
+    if (tmp / "acceptance/plan.json").is_file():
+        verification.report(tmp, load(folder / "requirements.json"), load(folder / "development.json"))
     shutil.copyfile(folder / "candidate.patch", tmp / "accepted.patch")
     for item in sorted((out / "deliveries").glob("round-*")):
         history = tmp / "review_history" / item.name
@@ -397,10 +449,11 @@ def resume(out, ask, rounds):
             root = out / "agents" / ROLES[stage]
             inbox = root / "inbox"
             delivery = inbox / "delivery"
-            # Design reviews must not inherit the previous candidate's files.
-            if stage in ("design_review", "review", "triage", "decide") and delivery.exists():
+            # Planning and design reviews must not inherit the previous candidate's files.
+            if root.name in ("leader", "reviewer") and delivery.exists():
                 shutil.rmtree(delivery)
             request = dict(round=n, objective=objective)
+            references = {}
             if stage == "develop":
                 prepare_revision(out, folder)
                 (root / "experiments" / number).mkdir(exist_ok=True)
@@ -414,21 +467,14 @@ def resume(out, ask, rounds):
                         archive.parent.mkdir(parents=True, exist_ok=True)
                         folder.rename(archive)
                     folder = archive
-                    request["development"] = load(folder / "development.json")
                 request["delivery"] = "inbox/delivery/"
-                if stage == "review":
-                    # Use the frozen candidate. requirements.json contains prior development context.
-                    delivery.mkdir()
-                    shutil.copytree(folder / "project", delivery / "project")
-                    shutil.copyfile(folder / "candidate.patch", delivery / "candidate.patch")
-                    shutil.copyfile(folder / "incremental.patch", delivery / "incremental.patch")
-                    copy_acceptance(folder / "acceptance", delivery / "acceptance")
-                else:
-                    shutil.copytree(folder, delivery)
-                    request.update(requirements=state["requirements"], constraints=state["constraints"],
-                                   regression_requirements=state["regression"])
-                if stage == "decide":
-                    request["review"] = load(folder / "review.json")
+                copy_delivery(folder, delivery, stage, state["attempt"])
+                if stage in ("triage", "decide"):
+                    files = leader_files(stage, state["attempt"])
+                    request.update(constraints=state["constraints"], **files)
+                    # Only the private receipt needs hashes for crash recovery.
+                    references = {key: verification.digest((out if path.startswith("public/") else root) / path)
+                                  for key, path in files.items()}
             prepare_request(state, stage, request)
             if stage == "develop":
                 save(folder / "requirements.json", request)
@@ -438,14 +484,15 @@ def resume(out, ask, rounds):
             receipt = out / "controller" / f"reply-{ticket}.json"
             if receipt.exists():
                 record = load(receipt)
-                if record["stage"] != stage or record["request"] != request:
+                if (record["stage"] != stage or record["request"] != request
+                        or record.get("references", {}) != references):
                     raise ValueError("Pending reply does not match the current stage")
                 answer = record["answer"]
             else:
                 answer = metrics.invoke(ask, stage, root, load(inbox / "request.json"), SCHEMAS[stage], state, ticket)
-            validate(answer, SCHEMAS[stage])
+            answer = validate_reply(stage, answer)
             if not receipt.exists():
-                save(receipt, dict(stage=stage, request=request, answer=answer))
+                save(receipt, dict(stage=stage, request=request, references=references, answer=answer))
             if stage == "analyze":
                 register_requirements(state, answer)
                 state["stage"] = "design" if state["policy"]["design_review"] else "develop"
@@ -480,11 +527,12 @@ def resume(out, ask, rounds):
                     save(folder / "review.json", answer)
                     state["stage"] = "decide"
             elif stage == "decide":
-                results = load(folder / "evidence" / f"attempt-{state['attempt']:03d}" / "results.json")
-                convergence.decide(state, request["review"], answer, results["checks"])
+                review = load(root / request["review_path"])
+                results = load(root / request["results_path"])
+                convergence.decide(state, review, answer, results["checks"])
                 if state["stage"] == "review":
                     # Even a rejected false positive must not bypass the full release review.
-                    save(folder / "incremental-review.json", request["review"])
+                    save(folder / "incremental-review.json", review)
                     save(folder / "incremental-decision.json", answer)
                 else:
                     save(folder / "decision.json", dict(answer, completed=state["stage"] == "export",

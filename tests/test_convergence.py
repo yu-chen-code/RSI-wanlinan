@@ -205,6 +205,7 @@ class Integration(unittest.TestCase):
             self.assertFalse((root / "inbox/delivery").exists())
             return dict(risks=[], counterexamples=["reorder"], recommendation="proceed")
         if stage == "plan":
+            self.assertFalse((root / "inbox/delivery").exists())
             return dict(strategy="proceed", guidance="check order", public_paths=[])
         if stage == "develop":
             self.count += 1
@@ -218,7 +219,7 @@ class Integration(unittest.TestCase):
                 dict(id="unit", script="check.py", assertions=[dict(requirement="R", line="ok")])]))
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(verification.run(root), 0)
-            return dict(status="passed", report="developer-only")
+            return dict(status="passed", report="developer-only" if self.count == 1 else None)
         delivery = root / "inbox/delivery"
         if stage == "review":
             self.modes.append(req["mode"])
@@ -233,8 +234,15 @@ class Integration(unittest.TestCase):
                 self.assertIn("-1", (delivery / "incremental.patch").read_text())
             return review(self.found, req["recheck_ids"])
         self.assertEqual(stage, "decide")
-        self.assertEqual(len(flow.load(delivery / "development.json")["checks"]), 1)
-        self.assertTrue((delivery / "evidence/self-test.md").exists())
+        self.assertNotIn("developer-only", json.dumps(req))
+        self.assertNotIn("review", req)
+        self.assertEqual(flow.load(root / req["review_path"])["report"], "checked")
+        self.assertFalse((delivery / "requirements.json").exists())
+        self.assertFalse((delivery / "evidence/self-test.md").exists())
+        result = flow.load(root / req["development_path"])
+        self.assertEqual(result, {"status": "passed", "report": "developer-only"} if self.count == 1
+                         else {"status": "passed"})
+        self.assertTrue((delivery / f"evidence/attempt-{req['attempt']:03d}/results.json").is_file())
         if self.found:
             self.found = False
             return decide("repair")
@@ -250,7 +258,10 @@ class Integration(unittest.TestCase):
                                       "develop", "review", "review", "decide"])
         self.assertEqual(self.modes, ["full", "incremental", "final"])
         self.assertEqual(flow.load(self.state)["policy"], convergence.DEFAULTS)
-        self.assertTrue((self.out / "final/evidence/self-test.md").is_file())
+        report = self.out / "final/evidence/self-test.md"
+        self.assertIn("attempt-002/unit.log", report.read_text(encoding="utf-8"))
+        self.assertNotIn("developer-only", report.read_text(encoding="utf-8"))
+        self.assertEqual(list(self.out.rglob("self-test.md")), [report])
 
     def test_design_local_repair_and_full_release(self):
         self.assertEqual(self.start(design_review=True), 0)
