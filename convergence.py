@@ -1,4 +1,4 @@
-"""Opt-in policy for stable product requirements and bounded repair attempts."""
+"""Iteration policy for stable product requirements and bounded repair attempts."""
 from collections import Counter
 from fnmatch import fnmatchcase
 
@@ -9,7 +9,7 @@ DEFAULTS = dict(max_attempts=3, redesign_after=2, fix_timeout=600, budget_second
 
 def policy(overrides):
     if not isinstance(overrides, dict) or overrides.keys() - DEFAULTS.keys():
-        raise ValueError("Invalid adaptive policy")
+        raise ValueError("Invalid iteration settings")
     config = {**DEFAULTS, **overrides}
     for key in ("max_attempts", "redesign_after", "fix_timeout", "budget_seconds", "reset_every"):
         minimum = 0 if key in ("budget_seconds", "reset_every") else 1
@@ -134,7 +134,7 @@ def record(state, review, answer):
 def decide(state, review, answer, tests):
     index(review["rechecks"], review_request(state)["recheck_ids"], "independent rechecks")
     audit = answer["acceptance_review"]
-    checks = index(audit["checks"], (r["id"] for r in state["registry"]), "Leader checks")
+    checks = index(audit["checks"], (r["id"] for r in state["registry"]), "Leader checks including regressions")
     settle_history(state, review, answer, tests)
     roots = record(state, review, answer)
     pending = open_items(state)

@@ -119,9 +119,9 @@ class Decisions(unittest.TestCase):
         def args(*argv):
             with patch.object(sys, "argv", ["rsi.py", *argv]):
                 return rsi.arguments()
-        opts = rsi.runtime_options(args("task.json", "--adaptive", "--design-review", "--max-attempts", "2",
+        opts = rsi.runtime_options(args("task.json", "--design-review", "--max-attempts", "2",
                                         "--public-path", "src/*", "--reset-every", "3", "--budget-minutes", "5"))
-        cfg = opts["adaptive"]
+        cfg = opts["policy"]
         self.assertTrue(cfg["design_review"])
         self.assertEqual(cfg["budget_seconds"], 300)
         self.assertEqual(cfg["public_paths"], ["src/*"])
@@ -129,8 +129,7 @@ class Decisions(unittest.TestCase):
         for extra in [["--max-attempts", "3"], ["--budget-minutes", "1"]]:
             with self.assertRaises(ValueError):
                 rsi.runtime_options(args("--resume", "x", *extra), opts)
-        with self.assertRaises(ValueError):
-            rsi.runtime_options(args("task.json", "--design-review"))
+        self.assertEqual(rsi.runtime_options(args("task.json"))["policy"], convergence.DEFAULTS)
 
     def test_accepted_history_must_be_rechecked_and_can_reopen(self):
         state = init()
@@ -154,7 +153,7 @@ class Decisions(unittest.TestCase):
         for n, attempt, expected in [(1, 1, 0), (2, 2, 0), (3, 1, 1)]:
             state.update(round=n, attempt=attempt)
             request = {}
-            flow.adaptive_request(state, "develop", request)
+            flow.prepare_request(state, "develop", request)
             self.assertEqual(request["context_window"], expected)
 
     def test_telemetry_keeps_latest_cumulative_counter_without_raw_output(self):
@@ -195,7 +194,7 @@ class Integration(unittest.TestCase):
 
     def ask(self, stage, root, req, schema):
         self.calls.append(stage)
-        self.assertTrue(req["adaptive"])
+        self.assertIs(schema, flow.SCHEMAS[stage])
         if stage == "analyze":
             return dict(requirements=[dict(id="R", description="change", acceptance_criteria=["check"], sources=[])],
                         constraints=["keep API"])
@@ -237,7 +236,15 @@ class Integration(unittest.TestCase):
 
     def start(self, **settings):
         return flow.start(self.repo, dict(requirement="modify"), self.out, 1, {}, self.ask,
-                          runtime={"adaptive": settings})
+                          runtime={"policy": settings} if settings else None)
+
+    def test_default_flow_local_repair_and_full_release(self):
+        self.assertEqual(self.start(), 0)
+        self.assertEqual(self.calls, ["analyze", "develop", "review", "decide",
+                                      "develop", "review", "review", "decide"])
+        self.assertEqual(self.modes, ["full", "incremental", "final"])
+        self.assertEqual(flow.load(self.state)["policy"], convergence.DEFAULTS)
+        self.assertTrue((self.out / "final/evidence/self-test.md").is_file())
 
     def test_design_local_repair_and_full_release(self):
         self.assertEqual(self.start(design_review=True), 0)
@@ -266,7 +273,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(flow.load(self.state)["status"], "budget_limit")
         self.assertFalse((self.out / "final").exists())
 
-    def test_adaptive_triage_keeps_existing_requirements(self):
+    def test_triage_keeps_existing_requirements(self):
         original = self.ask
         blocked = True
 
@@ -276,7 +283,7 @@ class Integration(unittest.TestCase):
                 blocked = False
                 return dict(status="blocked", report="missing baseline")
             if stage == "triage":
-                return dict(summary="use local baseline", action="continue", requirements=[], constraints=[],
+                return dict(summary="use local baseline", action="continue", constraints=[],
                             blockers=[dict(kind="implementation", detail="use local", evidence="log", next_step="fix")])
             if stage == "develop":
                 self.assertEqual(request["attempt"], 2)

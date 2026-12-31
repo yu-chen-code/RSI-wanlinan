@@ -91,7 +91,6 @@ def arguments():
     parser.add_argument("--model", help="override the model for all three roles")
     parser.add_argument("--effort", help="override reasoning effort for all three roles")
     parser.add_argument("--rounds", type=int, help="total review rounds (default: 5)")
-    parser.add_argument("--adaptive", action="store_true", help="stable requirements and bounded targeted repairs")
     parser.add_argument("--max-attempts", type=int, help="attempts including the initial candidate (default: 3)")
     parser.add_argument("--redesign-after", type=int, help="consecutive revisions with the same defect class")
     parser.add_argument("--fix-timeout", type=int, help="escalate local repairs after this many active seconds")
@@ -144,19 +143,14 @@ def runtime_options(args, saved=None):
         overrides["design_review"] = True
     if args.budget_minutes is not None:
         overrides["budget_seconds"] = args.budget_minutes * 60
-    if args.adaptive or "adaptive" in previous:
-        if saved is not None and "adaptive" not in saved:
-            raise ValueError("Cannot switch an existing run to adaptive mode")
-        config = convergence.policy({**previous.get("adaptive", {}), **overrides})
-        if saved is not None:
-            old = saved["adaptive"]
-            if any(config[k] != old[k] for k in config if k != "budget_seconds"):
-                raise ValueError("Adaptive policy is fixed on resume")
-            if config["budget_seconds"] < old["budget_seconds"]:
-                raise ValueError("Resume may only extend the budget")
-        opts["adaptive"] = config
-    elif overrides:
-        raise ValueError("These options require --adaptive")
+    old = previous.get("policy", {})
+    config = convergence.policy({**old, **overrides})
+    if old:
+        if any(config[k] != old[k] for k in config if k != "budget_seconds"):
+            raise ValueError("Iteration settings are fixed on resume")
+        if config["budget_seconds"] < old["budget_seconds"]:
+            raise ValueError("Resume may only extend the budget")
+    opts["policy"] = config
     for name, default in dict(rounds=5, timeout=7200, retries=2, retry_delay=5, min_free_gib=0).items():
         value = getattr(args, name)
         opts[name] = previous.get(name, default) if value is None else value
@@ -207,9 +201,9 @@ def execute(args, out=None):
             flow.check_final(out, f"round-{state['round']:03d}")
             print(out, "completed", sep="\n")
             return 0
+        if previous is not None and "policy" not in previous and "policy" in state:
+            previous["policy"] = state["policy"]
     profile = runtime_options(args, previous)
-    if out and ("policy" in state) != ("adaptive" in profile):
-        raise ValueError("Cannot switch workflow mode on resume")
     if out and previous is None and profile["roles"] != settings.models():
         raise ValueError("Legacy runs use the built-in role settings")
     if out and profile["rounds"] < state["round"]:
@@ -248,8 +242,8 @@ def execute(args, out=None):
             raise ValueError("Use the same execution profile and device allocation when resuming")
         migrate_leader(out)
         flow.save(config_path, profile)
-        if "adaptive" in profile:
-            state["policy"]["budget_seconds"] = profile["adaptive"]["budget_seconds"]
+        if "policy" in state:
+            state["policy"]["budget_seconds"] = profile["policy"]["budget_seconds"]
             flow.save(out / "controller/state.json", state)
         print(out, flush=True)
         code = flow.resume(out, ask, profile["rounds"])

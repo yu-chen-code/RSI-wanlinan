@@ -17,29 +17,8 @@ import settings
 HERE = Path(__file__).resolve().parent
 SKILLS = HERE / ".agents/skills"
 POLICY = {
-    "analyze": "INITIAL。只输出文字需求和验收条件，sources 一律为空数组。不要编写验收脚本。",
-    "develop": "每个有效需求 ID（含回归）恰好一个 checks 项。脚本和证据必须是已存在的非空普通文件。"
-               "script 用 acceptance/scripts/ 下的角色相对路径，evidence 用 experiments/round-NNN/ 下的角色相对路径。"
-               "把必要的原始证据复制到上述目录，勿复制模型、缓存、大文件或符号链接。"
-               "发现现有框架缺少目标所需能力时，继续实现并验证，不能仅定位限制或关闭校验。"
-               "确需裁决时返回 blocked，附已有检查，暂无可用脚本或证据才用 checks=[]。"
-               "report 逐项列明阻塞、已尝试的代码修复、证据和仍可推进的工作。是否暂停由 Leader 决定。"
-               "若 previous_result.triage 已给出裁决，沿用当前工作区和脚本，优先执行裁决要求，不能原样重复上报。",
-    "triage": "BLOCKER。你是本任务的 Leader。检查部分交付和实际证据，分开裁决所有阻塞，"
-              "现有源码缺少所需能力归为 implementation。即使外部资源或信息不全，仍有能推进的工作必须 continue，"
-              "新增具体任务、唯一 ID 和文字验收条件，sources=[]。原任务和回归继续有效，不重复下发旧 ID。"
-              "只有全部剩余阻塞都依赖外部资源或不可推导信息时才可 pause，明确恢复所需条件，"
-              "此时 requirements=[]、constraints=[]。两种裁决都必须填写非空 blockers，每项包含事实依据和下一步。",
-    "review": "只做独立代码检视。对照原始目标、基线、候选项目和累计补丁，追踪高风险路径，复核 accepted_findings。"
-              "不要索取或评判 Developer 的验收材料。每个问题有唯一编号，零意见也返回 Leader。",
-    "decide": "REVIEW。独立核查原始目标及全部有效需求（含回归）的验收脚本、配置和实测证据，填写 acceptance_review。"
-              "Reviewer 零意见时也必须核验。存在验收缺口时追加需求，纯验收问题用 sources=[]。"
-              "逐条裁决代码意见。采纳的 ID 必须全部在新需求的 sources 中出现，不得引用拒绝的 ID。"
-              "有任何需要修改的内容则 completed=false，给出新的需求 ID 和文字验收条件。完成时 requirements=[]。",
     "preflight": "环境预检。只按预检请求执行，不进入正式任务。",
-}
-ADAPTIVE_POLICY = {
-    "analyze": POLICY["analyze"] + "固定一组稳定产品需求，缺陷和执行步骤单独追踪。",
+    "analyze": "固定一组稳定产品需求，sources 一律为空数组。只输出文字需求和验收条件，缺陷与执行步骤单独追踪。",
     "design": "只设计，不改文件。给出实现方式、公共接口与数据传播路径、不支持范围及可复现实验。"
               "复审时根据 work.triggers 重新评估技术路线，不逐个打补丁。",
     "design_review": "只检视 proposal 和原始目标，找出风险、最小可复现反例、建议的支持范围和影响路径。",
@@ -55,7 +34,7 @@ ADAPTIVE_POLICY = {
 在 /work 运行 python /verify.py --jobs 2，可用 --only 检查ID 定向调试。检查失败先自行修复。
 最后一次改动后执行完整计划，使用 --resume 可复用本次未变化的通过项。报告和 checks 由程序生成。
 仅提交 status 与简短 report，说明修改和剩余限制。全部通过才可 passed，真正阻塞用 blocked 说明证据及下一步。""",
-    "triage": "裁决阻塞，保留固定产品要求。只用 summary 和 blockers 指明修复方向。requirements=[]。"
+    "triage": "裁决阻塞，保留固定产品要求。只用 summary 和 blockers 指明修复方向，constraints 仅列新增约束。"
               "有可执行工作就 continue，仅全部依赖外部资源或信息时 pause。",
     "review": """独立检视项目与代码。full、final 都要完整检查累计补丁。
 incremental 重点检查 incremental.patch、changed_files 和受影响调用链，可主动扩大范围。
@@ -77,7 +56,7 @@ python /npu.py --ranks 8 --timeout 1800 train.py [脚本参数]。填文件名�
 --baseline 切到原始代码。训练环境的 cwd 和 PYTHONPATH 为 /project (只读)，脚本和配置在 /acceptance (只读)，
 资产在 /resources (只读)，唯一持久输出目录为 /output 即 $RSI_OUTPUT，临时文件写 /tmp。无外网。
 每次调用均显示 /work/jobs/<编号>，含 run.log、status.json、command.json 和 output/，后续训练可由 /jobs/<编号> 读取。
-等待作业完成，不因工具调用暂时返回就重复发起。每轮验收应保存必要日志到 experiments/round-NNN/。
+等待作业完成，不因工具调用暂时返回就重复发起。把必要训练证据保存到本次尝试的 $RSI_OUTPUT 目录。
 若有资源说明请读取 /work/public/resources.json，训练设备仅在本命令的子进程中可见。"""
 
 
@@ -212,11 +191,7 @@ class Codex:
         (call / "channel").mkdir()
         instructions = _role_instructions(root)
         npu = role == "developer" and self.npu
-        adaptive = request.get("adaptive")
-        if adaptive:
-            instructions += "\n本次采用 adaptive 流程。交接字段、阶段动作和输出遵从下方要求及本次 Schema。"
-        policy = (ADAPTIVE_POLICY if adaptive else POLICY)[stage] + ("\n" + TOOL if npu else "")
-        instructions += "\n" + policy
+        instructions += "\n" + POLICY[stage] + ("\n" + TOOL if npu else "")
         (root / "AGENTS.md").write_text(instructions, encoding="utf-8")
         prompt = (instructions +
                   "\n当前阶段 " + stage + "。不委派，不访问认证信息。仅按 JSON Schema 回复。"
@@ -277,8 +252,7 @@ class Codex:
             error = recovery.TransportError if recovery.transient(log) else RuntimeError
             raise error(f"Codex exited {process.returncode}. Check {log}")
         current = thread_id(events)
-        if adaptive:
-            self.last_usage = metrics.usage(events)
+        self.last_usage = metrics.usage(events)
         if previous and current != previous or not previous and current in ids.values():
             raise ValueError("Role session mismatch")
         save(sessions, dict(ids, **{role: current}))

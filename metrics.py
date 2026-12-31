@@ -55,8 +55,6 @@ def summary(path):
 
 
 def invoke(ask, stage, root, request, schema, state, ticket):
-    if "policy" not in state:
-        return ask(stage, root, request, schema)
     started = time.monotonic()
     success = False
     try:

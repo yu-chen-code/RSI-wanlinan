@@ -91,7 +91,8 @@ def validate_plan(root, active):
         script = check.get("script")
         require(type(script) is str and not any(c in script for c in "\\:\0")
                 and not PurePosixPath(script).is_absolute() and ".." not in PurePosixPath(script).parts
-                and script.endswith(".py") and (root / "acceptance/scripts" / script).is_file(),
+                and script.endswith(".py") and (root / "acceptance/scripts" / script).is_file()
+                and (root / "acceptance/scripts" / script).stat().st_size > 0,
                 f"Expected a relative Python script under acceptance/scripts for {key}")
         for field in ("args", "depends_on"):
             values = check.get(field, [])

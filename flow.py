@@ -2,7 +2,7 @@
 import errno
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import shutil
 import stat
 import subprocess
@@ -23,21 +23,10 @@ def many(item):
 
 STR, BOOL = dict(type="string"), dict(type="boolean")
 REQ = obj(id=STR, description=STR, acceptance_criteria=many(STR), sources=many(STR))
-PLAN = dict(requirements=many(REQ), constraints=many(STR))
-CHECK = obj(id=STR, passed=BOOL, script=STR, evidence=STR, detail=STR)
 ACCEPTANCE_REVIEW = obj(objective_covered=BOOL, summary=STR, checks=many(obj(id=STR, passed=BOOL, evidence=STR)))
 FINDING = obj(id=STR, location=STR, issue=STR, evidence=STR, suggestion=STR)
 BLOCKER = obj(kind=dict(type="string", enum=["implementation", "resource", "information"]),
               detail=STR, evidence=STR, next_step=STR)
-SCHEMAS = {
-    "analyze": obj(**PLAN),
-    "develop": obj(status=dict(type="string", enum=["passed", "blocked"]), report=STR, checks=many(CHECK)),
-    "triage": obj(action=dict(type="string", enum=["continue", "pause"]), summary=STR,
-                  blockers=many(BLOCKER), **PLAN),
-    "review": obj(report=STR, findings=many(FINDING)),
-    "decide": obj(completed=BOOL, summary=STR, acceptance_review=ACCEPTANCE_REVIEW,
-                  decisions=many(obj(id=STR, accept=BOOL, reason=STR)), **PLAN),
-}
 ROLES = dict(analyze="leader", develop="developer", triage="leader", review="reviewer", decide="leader",
              design="developer", design_review="reviewer", plan="leader")
 
@@ -46,8 +35,9 @@ def choice(*values):
     return dict(type="string", enum=list(values))
 
 
-ADAPTIVE = {
-    **SCHEMAS,
+SCHEMAS = {
+    "analyze": obj(requirements=many(REQ), constraints=many(STR)),
+    "triage": obj(action=choice("continue", "pause"), summary=STR, blockers=many(BLOCKER), constraints=many(STR)),
     "design": obj(approach=STR, interfaces=many(STR), unsupported=many(STR), tests=many(STR)),
     "design_review": obj(risks=many(STR), counterexamples=many(STR), recommendation=STR),
     "plan": obj(strategy=choice("proceed", "redesign", "restrict", "revert", "split", "pause"),
@@ -134,25 +124,9 @@ def export_tree(repo, target):
     git(repo, "checkout-index", "--all", "--prefix=" + target.as_posix() + "/")
 
 
-def verify_checks(answer, root, number, active):
-    checks = answer["checks"]
-    covered = ids(checks)
-    if not covered <= active:
-        raise ValueError("Unknown requirement ID")
-    if answer["status"] == "blocked":
-        return
-    if covered != active or not all(row["passed"] for row in checks):
-        raise ValueError("Passed requires a passing check for every active requirement")
-    for row in checks:
-        for key, prefix in (("script", "acceptance/scripts"), ("evidence", f"experiments/{number}")):
-            value = row[key]
-            path = PurePosixPath(value)
-            if ("\\" in value or ":" in value or ".." in path.parts or not path.is_relative_to(prefix)
-                    or not (root / path).is_file() or not (root / path).stat().st_size):
-                raise ValueError(f"Missing or invalid {key} for {row['id']}")
-
-
-def snapshot(dev, folder, number, base, answer, active, *, state=None, request=None):
+def snapshot(dev, folder, state, request, answer):
+    base = state["base"]
+    number = folder.name
     repo = dev / "workspace/project"
     evidence = dev / "experiments" / number
     check_directory(dev / "workspace")
@@ -160,11 +134,9 @@ def snapshot(dev, folder, number, base, answer, active, *, state=None, request=N
     check_tree(repo, project=True)
     check_tree(dev / "acceptance")
     check_tree(evidence)
-    adaptive = state is not None
     passed = answer["status"] == "passed"
-    if adaptive:
-        answer["checks"] = verification.collect(dev, request, active) if passed else []
-    verify_checks(answer, dev, number, active)
+    checks = verification.collect(dev, request, ids(state["registry"])) if passed else []
+    answer = dict(answer, checks=checks)
     if not (repo / ".git").is_dir() or git(repo, "rev-parse", "HEAD").decode().strip() != base:
         raise ValueError("Developer changed the Git baseline")
     git(repo, "add", "-A")
@@ -172,7 +144,7 @@ def snapshot(dev, folder, number, base, answer, active, *, state=None, request=N
     patch = git(repo, "diff", "--cached", "--binary", "--full-index", "--no-ext-diff",
                 "--no-textconv", "--no-renames", base, "--")
     (folder / "candidate.patch").write_bytes(patch)
-    if adaptive and passed:
+    if passed:
         previous = state.get("tree", base)
         opts = ("diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames")
         delta = git(repo, *opts, "--binary", "--full-index", previous, "--")
@@ -182,7 +154,7 @@ def snapshot(dev, folder, number, base, answer, active, *, state=None, request=N
         state["tree"] = git(repo, "write-tree").decode().strip()
     for sub in ("scripts", "configs"):
         shutil.copytree(dev / "acceptance" / sub, folder / "acceptance" / sub)
-    if adaptive and passed:
+    if passed:
         attempt = verification.output_dir(dev, request)
         shutil.copyfile(dev / "acceptance/plan.json", folder / "acceptance/plan.json")
         shutil.copytree(attempt, folder / "evidence" / attempt.name)
@@ -192,63 +164,64 @@ def snapshot(dev, folder, number, base, answer, active, *, state=None, request=N
     save(folder / "development.json", answer)
 
 
-def accepted_findings(deliveries, current_round):
-    """Carry forward only prior code findings accepted by Leader, scoped by round."""
-    history = []
-    for n in range(1, current_round):
-        folder = deliveries / f"round-{n:03d}"
-        decisions = load(folder / "decision.json")["decisions"]
-        accepted = {row["id"] for row in decisions if row["accept"]}
-        history.extend(dict(round=n, **row) for row in load(folder / "review.json")["findings"]
-                       if row["id"] in accepted)
-    return history
+def upgrade_checkpoint(out, state):
+    """Convert a pre-plan run once. Keep its workspace, history and requirement IDs."""
+    runtime = out / "controller/runtime.json"
+    settings = load(runtime).get("policy", {}) if runtime.exists() else {}
+    convergence.initialize(state, settings)
+    if state["stage"] == "export" or state["status"] == "completed":
+        return  # An approved delivery can still be exported offline.
+    # Old role replies use different schemas and cannot certify a new candidate.
+    state.pop("pending", None)
+    if state["previous_result"]:
+        state["previous_result"].pop("checks", None)
+    if state["stage"] in ("review", "decide"):
+        state.update(stage="develop", direction="保留当前代码，在送审前生成验收计划并重新验证。")
+    known = ids(state["registry"])
+    for n in range(1, state["round"]):
+        folder = out / "deliveries" / f"round-{n:03d}"
+        decision = load(folder / "decision.json")
+        accepted = {d["id"]: d["reason"] for d in decision["decisions"] if d["accept"]}
+        for row in load(folder / "review.json")["findings"]:
+            key = row["id"]
+            if key not in accepted:
+                continue
+            refs = [r["id"] for r in decision["requirements"] if key in r["sources"]]
+            if not refs or not set(refs) <= known:
+                raise ValueError("Cannot recover the requirement for a historical finding")
+            name = f"v{n}/{key}"
+            state["findings"].append(dict(row, id=name, root_cause=name, status="open", reason=accepted[key],
+                                          requirement_ids=refs, severity="unknown", blocking=True,
+                                          reproducer=row["evidence"], revision=n, disposition="fix"))
+    state["revision"] = state["round"] - 1
 
 
-def schedule(state, answer, findings=None, *, extend=False):
-    accepted = set()
-    if findings is not None:
-        audit = answer["acceptance_review"]
-        if ids(audit["checks"]) != ids(state["registry"]):
-            raise ValueError("Leader must review every active requirement, including regressions")
-        passed = audit["objective_covered"] and all(c["passed"] for c in audit["checks"])
-        if answer["completed"] and not passed:
-            raise ValueError("Completion requires full objective coverage and passing Leader checks")
-        if ids(answer["decisions"]) != ids(findings):
-            raise ValueError("Every finding needs exactly one decision")
-        accepted = {row["id"] for row in answer["decisions"] if row["accept"]}
+def register_requirements(state, answer):
     reqs = answer["requirements"]
-    if ids(reqs) & ids(state["registry"]) or any(not row["acceptance_criteria"] for row in reqs):
-        raise ValueError("New requirements need unique IDs and nonempty criteria")
-    if {ref for row in reqs for ref in row["sources"]} != accepted:
-        raise ValueError("Requirement sources must cover exactly the accepted findings")
-    if bool(reqs) == answer.get("completed", False):
-        raise ValueError("Completion requires no changes, otherwise provide next requirements")
-    state["constraints"] = list(dict.fromkeys(state["constraints"] + answer["constraints"]))
-    if extend:
-        # Triage extends the current work. Only review can start a new round.
-        state["requirements"].extend(reqs)
-    else:
-        state["regression"] = [r["id"] for r in state["registry"]]
-        state["requirements"] = list(reqs)
-    state["registry"].extend(reqs)
+    if not ids(reqs) or any(not r["acceptance_criteria"] or r["sources"] for r in reqs):
+        raise ValueError("Initial requirements need unique IDs, nonempty criteria and no finding sources")
+    state.update(registry=reqs, requirements=reqs, regression=[],
+                 constraints=list(dict.fromkeys(answer["constraints"])))
 
 
 def apply_triage(state, answer):
-    """Leader can pause only for external dependencies, or extend the current task."""
+    """Triage blockers without growing the product requirements."""
     if not answer["blockers"]:
         raise ValueError("Leader must identify the blocking issues and cite evidence")
     if answer["action"] == "pause":
-        if (answer["requirements"] or answer["constraints"]
+        if (answer["constraints"]
                 or any(row["kind"] == "implementation" for row in answer["blockers"])):
             raise ValueError("Only outstanding resource or information needs can justify a pause")
         state["status"] = "paused"
-    elif "policy" in state:
-        state["constraints"] = list(dict.fromkeys(state["constraints"] + answer["constraints"]))
     else:
-        schedule(state, answer, extend=True)
+        state["constraints"] = list(dict.fromkeys(state["constraints"] + answer["constraints"]))
     state["previous_result"]["triage"] = answer
     state["attempt"] += 1
     state["stage"] = "develop"
+    state["direction"] = answer["summary"]
+    if state["attempt"] > state["policy"]["max_attempts"]:
+        state.update(round=state["round"] + 1, attempt=1, stage="design", dispatch="redesign",
+                     reasons=["blocked_attempt_limit"])
 
 
 def start(source, task, out, rounds, resources, ask, *, runtime=None):
@@ -281,8 +254,7 @@ def start(source, task, out, rounds, resources, ask, *, runtime=None):
     export_tree(project, public / "baseline")
     state = dict(base=base, round=1, attempt=1, stage="analyze", status="ready",
                  registry=[], constraints=[], previous_result=None)
-    if runtime and runtime.get("adaptive") is not None:
-        convergence.initialize(state, runtime["adaptive"])
+    convergence.initialize(state, (runtime or {}).get("policy", {}))
     save(out / "controller/state.json", state)
     return resume(out, ask, rounds)
 
@@ -337,11 +309,11 @@ def _publish(out, folder, summary):
     tmp.rename(final)
 
 
-def prepare_revision(out, folder, state):
+def prepare_revision(out, folder):
     """Keep reviewed attempts separate from partial writes during crash recovery."""
     if folder.exists():
-        if "policy" in state and (folder / "decision.json").is_file():
-            old = load(folder / "requirements.json")["attempt"]
+        if (folder / "decision.json").is_file():
+            old = load(folder / "requirements.json").get("attempt", 1)
             archive = out / "attempts" / folder.name / f"attempt-{old:03d}"
             archive.parent.mkdir(parents=True, exist_ok=True)
         else:
@@ -350,8 +322,8 @@ def prepare_revision(out, folder, state):
     folder.mkdir()
 
 
-def adaptive_request(state, stage, request):
-    request.update(adaptive=True, attempt=state["attempt"])
+def prepare_request(state, stage, request):
+    request["attempt"] = state["attempt"]
     interval = state["policy"]["reset_every"]
     if interval:
         request["context_window"] = (state["round"] - 1) // interval
@@ -375,15 +347,16 @@ def resume(out, ask, rounds):
     path = out / "controller/state.json"
     public, deliveries = out / "public", out / "deliveries"
     state = load(path)
-    adaptive = isinstance(state, dict) and "policy" in state
-    schemas = ADAPTIVE if adaptive else SCHEMAS
     statuses = {"ready", "running", "blocked", "paused", "error", "round_limit", "budget_limit", "completed"}
-    if (rounds < 1 or not isinstance(state, dict) or state.get("stage") not in (*schemas, "export")
+    if (rounds < 1 or not isinstance(state, dict) or state.get("stage") not in (*SCHEMAS, "export")
             or type(state.get("round")) is not int or state["round"] < 1
             or type(state.get("attempt", 1)) is not int or state.get("attempt", 1) < 1
             or state.get("status") not in statuses):
         raise ValueError("Invalid controller state or round limit")
     state.setdefault("attempt", 1)
+    if "policy" not in state:
+        upgrade_checkpoint(out, state)
+        save(path, state)
     if state["status"] == "blocked":  # Upgrade an interrupted pre-triage run.
         state.update(stage="triage", status="ready")
         save(path, state)
@@ -392,14 +365,13 @@ def resume(out, ask, rounds):
         before = load(path)
         n, stage = state["round"], state["stage"]
         save(public / "requirements_registry.json", state["registry"])
-        if adaptive:
-            save(out / "controller/findings.json", state["findings"])
-            budget = state["policy"]["budget_seconds"]
-            if (stage != "export" and budget and state["spent"] >= budget and
-                    not (state.get("pending") and
-                         (out / "controller" / f"reply-{state['pending']}.json").is_file())):
-                save(path, dict(state, status="budget_limit"))
-                return 1
+        save(out / "controller/findings.json", state["findings"])
+        budget = state["policy"]["budget_seconds"]
+        if (stage != "export" and budget and state["spent"] >= budget and
+                not (state.get("pending") and
+                     (out / "controller" / f"reply-{state['pending']}.json").is_file())):
+            save(path, dict(state, status="budget_limit"))
+            return 1
         if n > rounds:
             save(path, dict(state, status="round_limit"))
             return 1
@@ -420,10 +392,10 @@ def resume(out, ask, rounds):
             inbox = root / "inbox"
             request = dict(round=n, objective=objective)
             if stage == "develop":
-                prepare_revision(out, folder, state)
+                prepare_revision(out, folder)
                 (root / "experiments" / number).mkdir(exist_ok=True)
                 request.update(requirements=state["requirements"], regression_requirements=state["regression"],
-                               constraints=state["constraints"], previous_result=state["previous_result"])
+                               constraints=state["constraints"])
             elif stage in ("triage", "review", "decide"):
                 if stage == "triage":
                     # Preserve the complete interrupted snapshot even on a failed Leader call.
@@ -432,7 +404,7 @@ def resume(out, ask, rounds):
                         archive.parent.mkdir(parents=True, exist_ok=True)
                         folder.rename(archive)
                     folder = archive
-                    request.update(attempt=state["attempt"], development=load(folder / "development.json"))
+                    request["development"] = load(folder / "development.json")
                 delivery = inbox / "delivery"
                 if delivery.exists():
                     shutil.rmtree(delivery)
@@ -442,18 +414,14 @@ def resume(out, ask, rounds):
                     delivery.mkdir()
                     shutil.copytree(folder / "project", delivery / "project")
                     shutil.copyfile(folder / "candidate.patch", delivery / "candidate.patch")
-                    if adaptive:
-                        shutil.copyfile(folder / "incremental.patch", delivery / "incremental.patch")
-                    else:
-                        request["accepted_findings"] = accepted_findings(deliveries, n)
+                    shutil.copyfile(folder / "incremental.patch", delivery / "incremental.patch")
                 else:
                     shutil.copytree(folder, delivery)
                     request.update(requirements=state["requirements"], constraints=state["constraints"],
                                    regression_requirements=state["regression"])
                 if stage == "decide":
                     request["review"] = load(folder / "review.json")
-            if adaptive:
-                adaptive_request(state, stage, request)
+            prepare_request(state, stage, request)
             if stage == "develop":
                 save(folder / "requirements.json", request)
             save(inbox / "request.json", request)
@@ -466,15 +434,13 @@ def resume(out, ask, rounds):
                     raise ValueError("Pending reply does not match the current stage")
                 answer = record["answer"]
             else:
-                answer = metrics.invoke(ask, stage, root, load(inbox / "request.json"), schemas[stage], state, ticket)
-            validate(answer, schemas[stage])
+                answer = metrics.invoke(ask, stage, root, load(inbox / "request.json"), SCHEMAS[stage], state, ticket)
+            validate(answer, SCHEMAS[stage])
             if not receipt.exists():
                 save(receipt, dict(stage=stage, request=request, answer=answer))
             if stage == "analyze":
-                if adaptive and not answer["requirements"]:
-                    raise ValueError("Adaptive mode requires acceptance criteria")
-                schedule(state, answer)
-                state["stage"] = "design" if adaptive and state["policy"]["design_review"] else "develop"
+                register_requirements(state, answer)
+                state["stage"] = "design" if state["policy"]["design_review"] else "develop"
             elif stage in ("design", "design_review", "plan"):
                 design_dir = out / "designs" / number
                 design_dir.mkdir(exist_ok=True, parents=True)
@@ -492,31 +458,20 @@ def resume(out, ask, rounds):
                     state.pop("proposal")
                     state.pop("critique")
             elif stage == "develop":
-                snapshot(root, folder, number, state["base"], answer, ids(state["registry"]),
-                         state=state if adaptive else None, request=request)
-                previous = dict(round=n, workspace="workspace/project/", **answer)
-                if adaptive:
-                    previous.pop("checks")
-                state["previous_result"] = previous
+                snapshot(root, folder, state, request, answer)
+                state["previous_result"] = dict(round=n, workspace="workspace/project/", **answer)
                 state["stage"] = "triage" if answer["status"] == "blocked" else "review"
             elif stage == "triage":
-                if adaptive and answer["requirements"]:
-                    raise ValueError("Triage must preserve the product requirements")
                 apply_triage(state, answer)
-                if adaptive:
-                    state["direction"] = answer["summary"]
-                    if state["attempt"] > state["policy"]["max_attempts"]:
-                        state.update(round=n + 1, attempt=1, stage="design", dispatch="redesign",
-                                     reasons=["blocked_attempt_limit"])
                 save(folder / "triage.json", answer)
             elif stage == "review":
                 ids(answer["findings"])
-                if adaptive and not convergence.review_complete(state, answer):
+                if not convergence.review_complete(state, answer):
                     save(folder / "incremental-review.json", answer)
                 else:
                     save(folder / "review.json", answer)
                     state["stage"] = "decide"
-            elif adaptive:
+            elif stage == "decide":
                 results = load(folder / "evidence" / f"attempt-{state['attempt']:03d}" / "results.json")
                 convergence.decide(state, request["review"], answer, results["checks"])
                 if state["stage"] == "review":
@@ -526,20 +481,12 @@ def resume(out, ask, rounds):
                 else:
                     save(folder / "decision.json", dict(answer, completed=state["stage"] == "export",
                                                         outcome=convergence.status(state)))
-            else:
-                schedule(state, answer, request["review"]["findings"])
-                save(folder / "decision.json", answer)
-                state["stage"] = "export" if answer["completed"] else "develop"
-                if not answer["completed"]:
-                    state["round"] += 1
-                    state["attempt"] = 1
             save(path, state)
             if state["status"] == "paused":
                 return 1
         except (Exception, KeyboardInterrupt) as exc:
             # Rejected outputs must be corrected by the role on an explicit resume.
-            if adaptive:
-                before.update(spent=state["spent"], attempt_seconds=state.get("attempt_seconds", 0))
+            before.update(spent=state["spent"], attempt_seconds=state.get("attempt_seconds", 0))
             before.pop("pending", None)
             if isinstance(exc, KeyboardInterrupt) or (isinstance(exc, OSError) and exc.errno in {
                     errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC), errno.EIO, errno.EINTR}):

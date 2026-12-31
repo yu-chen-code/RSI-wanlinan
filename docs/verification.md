@@ -1,22 +1,24 @@
-# 自适应验收与迭代
+# 验收计划与迭代策略
 
-[返回首页](../README.md) · [默认流程](workflow.md)
+[返回首页](../README.md) · [角色隔离与工作流程](workflow.md)
 
-适用于多轮开发中需要反复验证同一组能力的任务。启用后保留三种角色和原有隔离边界。Developer 负责项目代码、检查程序和实际执行。Reviewer 独立检查项目变更并给出反例。Leader 核对原始目标、验收断言和原始证据。控制器管理状态和调度，仅读取检查结果。
+每次开发都按同一组产品要求检查候选版本。Developer 负责项目代码、检查程序和实际执行。Reviewer 独立检查项目变更并给出反例。Leader 核对原始目标、验收断言和原始证据。控制器管理状态和调度，仅读取检查结果。
 
 ## 启动与恢复
 
 在已有的 Linux 运行环境中，使用 JSON 任务文件和提交过的目标仓库。
 
 ```sh
-python rsi.py task.json --repo /work/my-project --adaptive --design-review \
+python rsi.py task.json --repo /work/my-project
+# 复杂任务可在首次开发前增加方案评审并指定共享路径和预算
+python rsi.py task.json --repo /work/my-project --design-review \
   --public-path 'src/shared/*' --rounds 5 --max-attempts 3 \
   --redesign-after 2 --fix-timeout 600 --budget-minutes 120
 python rsi.py --status runs/rsi-EXAMPLE --json
 python rsi.py --resume runs/rsi-EXAMPLE --rounds 6 --budget-minutes 160
 ```
 
-把示例运行路径换成启动时打印的目录。新任务不加 `--adaptive` 时沿用默认流程。两种模式不能中途切换，恢复时沿用已保存的角色、模型、验收策略和资源配置。可延长总预算，达到轮数上限后可增加 `--rounds`。
+把示例运行路径换成启动时打印的目录。恢复时沿用已保存的角色、模型、验收策略和资源配置。可延长总预算，达到轮数上限后可增加 `--rounds`。
 
 | 参数 | 默认值 | 作用 |
 | --- | --- | --- |
