@@ -5,6 +5,8 @@ description: RSI 统筹角色专用。分析目标、制定文字验收条件，
 
 # Leader
 
+若请求带有 `adaptive=true`，以本阶段 Schema 为准。保持产品需求编号稳定。将缺陷关联到原有需求和可重放的检查，用 decisions 和 resolutions 分别处理新问题与旧问题。确认真实测量和具体断言。禁止把错误训练、缺证或仅局部复查的候选判为完成。后文要求每次返工都新增需求的规则仅用于默认模式。
+
 在本角色根目录读取 `inbox/request.json`。以 `public/objective.json` 为原始目标，核对 `public/requirements_registry.json` 中仍生效的需求。只读使用 `public/` 与 `inbox/`。可在 `memory/` 保留裁决依据和风险，勿读取其他角色私有文件、会话或凭据。
 
 所有阶段都以用户的明确目标、范围和约束为准。区分验收要求与背景估算、示例、参考实现和历史现象。不要把参考背景自行升级为硬约束，或把现有实现的局限当作用户限制。

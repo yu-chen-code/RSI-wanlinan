@@ -8,6 +8,10 @@ import stat
 import subprocess
 from uuid import uuid4
 
+import convergence
+import metrics
+import verification
+
 
 def obj(**fields):
     return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
@@ -34,7 +38,32 @@ SCHEMAS = {
     "decide": obj(completed=BOOL, summary=STR, acceptance_review=ACCEPTANCE_REVIEW,
                   decisions=many(obj(id=STR, accept=BOOL, reason=STR)), **PLAN),
 }
-ROLES = dict(analyze="leader", develop="developer", triage="leader", review="reviewer", decide="leader")
+ROLES = dict(analyze="leader", develop="developer", triage="leader", review="reviewer", decide="leader",
+             design="developer", design_review="reviewer", plan="leader")
+
+
+def choice(*values):
+    return dict(type="string", enum=list(values))
+
+
+ADAPTIVE = {
+    **SCHEMAS,
+    "design": obj(approach=STR, interfaces=many(STR), unsupported=many(STR), tests=many(STR)),
+    "design_review": obj(risks=many(STR), counterexamples=many(STR), recommendation=STR),
+    "plan": obj(strategy=choice("proceed", "redesign", "restrict", "revert", "split", "pause"),
+                guidance=STR, public_paths=many(STR)),
+    "develop": obj(status=choice("passed", "blocked"), report=STR),
+    "review": obj(report=STR, scope_changed=BOOL,
+                  findings=many(obj(**FINDING["properties"], severity=choice("P0", "P1", "P2", "P3"),
+                                    blocking=BOOL, root_cause=STR, origin=choice("existing", "new", "regression"),
+                                    reproducer=STR)),
+                  rechecks=many(obj(id=STR, passed=BOOL, evidence=STR))),
+    "decide": obj(action=choice("complete", "repair", "revise", "redesign"), summary=STR,
+                  acceptance_review=ACCEPTANCE_REVIEW,
+                  decisions=many(obj(id=STR, action=choice("fix", "reject", "defer", "merge", "restrict", "revert"),
+                                     reason=STR, requirement_ids=many(STR), merge_into=STR)),
+                  resolutions=many(obj(id=STR, verified=BOOL, test_ids=many(STR), reason=STR))),
+}
 
 
 def validate(value, schema, key="response"):
@@ -123,7 +152,7 @@ def verify_checks(answer, root, number, active):
                 raise ValueError(f"Missing or invalid {key} for {row['id']}")
 
 
-def snapshot(dev, folder, number, base, answer, active):
+def snapshot(dev, folder, number, base, answer, active, *, state=None, request=None):
     repo = dev / "workspace/project"
     evidence = dev / "experiments" / number
     check_directory(dev / "workspace")
@@ -131,6 +160,10 @@ def snapshot(dev, folder, number, base, answer, active):
     check_tree(repo, project=True)
     check_tree(dev / "acceptance")
     check_tree(evidence)
+    adaptive = state is not None
+    passed = answer["status"] == "passed"
+    if adaptive:
+        answer["checks"] = verification.collect(dev, request, active) if passed else []
     verify_checks(answer, dev, number, active)
     if not (repo / ".git").is_dir() or git(repo, "rev-parse", "HEAD").decode().strip() != base:
         raise ValueError("Developer changed the Git baseline")
@@ -139,9 +172,23 @@ def snapshot(dev, folder, number, base, answer, active):
     patch = git(repo, "diff", "--cached", "--binary", "--full-index", "--no-ext-diff",
                 "--no-textconv", "--no-renames", base, "--")
     (folder / "candidate.patch").write_bytes(patch)
+    if adaptive and passed:
+        previous = state.get("tree", base)
+        opts = ("diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames")
+        delta = git(repo, *opts, "--binary", "--full-index", previous, "--")
+        (folder / "incremental.patch").write_bytes(delta)
+        paths = git(repo, *opts, "--name-only", "-z", previous, "--")
+        convergence.set_scope(state, [os.fsdecode(p) for p in paths.split(b"\0") if p])
+        state["tree"] = git(repo, "write-tree").decode().strip()
     for sub in ("scripts", "configs"):
         shutil.copytree(dev / "acceptance" / sub, folder / "acceptance" / sub)
-    shutil.copytree(evidence, folder / "evidence")
+    if adaptive and passed:
+        attempt = verification.output_dir(dev, request)
+        shutil.copyfile(dev / "acceptance/plan.json", folder / "acceptance/plan.json")
+        shutil.copytree(attempt, folder / "evidence" / attempt.name)
+        verification.report(folder, request, answer)
+    else:
+        shutil.copytree(evidence, folder / "evidence")
     save(folder / "development.json", answer)
 
 
@@ -195,6 +242,8 @@ def apply_triage(state, answer):
                 or any(row["kind"] == "implementation" for row in answer["blockers"])):
             raise ValueError("Only outstanding resource or information needs can justify a pause")
         state["status"] = "paused"
+    elif "policy" in state:
+        state["constraints"] = list(dict.fromkeys(state["constraints"] + answer["constraints"]))
     else:
         schedule(state, answer, extend=True)
     state["previous_result"]["triage"] = answer
@@ -230,8 +279,11 @@ def start(source, task, out, rounds, resources, ask, *, runtime=None):
     git(project, "remote", "remove", "origin")
     git(project, "checkout", "-q", "--detach", base)
     export_tree(project, public / "baseline")
-    save(out / "controller/state.json", dict(base=base, round=1, attempt=1, stage="analyze", status="ready",
-                                           registry=[], constraints=[], previous_result=None))
+    state = dict(base=base, round=1, attempt=1, stage="analyze", status="ready",
+                 registry=[], constraints=[], previous_result=None)
+    if runtime and runtime.get("adaptive") is not None:
+        convergence.initialize(state, runtime["adaptive"])
+    save(out / "controller/state.json", state)
     return resume(out, ask, rounds)
 
 
@@ -271,8 +323,51 @@ def _publish(out, folder, summary):
             (history / attempt.name).mkdir()
             for path in attempt.glob("*.json"):
                 shutil.copyfile(path, history / attempt.name / path.name)
+        for attempt in sorted((out / "attempts" / item.name).glob("attempt-*")):
+            target = history / "revisions" / attempt.name
+            target.mkdir(parents=True)
+            for path in attempt.glob("*.json"):
+                shutil.copyfile(path, target / path.name)
+    for name in ("findings.json", "metrics.jsonl"):
+        if (out / "controller" / name).is_file():
+            shutil.copyfile(out / "controller" / name, tmp / name)
+    if (out / "designs").is_dir():
+        shutil.copytree(out / "designs", tmp / "review_history/designs")
     (tmp / "summary.md").write_text(summary + "\n", encoding="utf-8")
     tmp.rename(final)
+
+
+def prepare_revision(out, folder, state):
+    """Keep reviewed attempts separate from partial writes during crash recovery."""
+    if folder.exists():
+        if "policy" in state and (folder / "decision.json").is_file():
+            old = load(folder / "requirements.json")["attempt"]
+            archive = out / "attempts" / folder.name / f"attempt-{old:03d}"
+            archive.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            archive = out / "controller" / f"{folder.name}-{uuid4().hex}"
+        folder.rename(archive)
+    folder.mkdir()
+
+
+def adaptive_request(state, stage, request):
+    request.update(adaptive=True, attempt=state["attempt"])
+    interval = state["policy"]["reset_every"]
+    if interval:
+        request["context_window"] = (state["round"] - 1) // interval
+    if stage == "review":
+        request.update(convergence.review_request(state))
+    elif stage == "design_review":
+        request["proposal"] = state["proposal"]
+    elif stage == "plan":
+        request.update(work=convergence.work(state), proposal=state["proposal"], critique=state["critique"])
+    elif stage in ("develop", "design", "decide"):
+        request["work"] = convergence.work(state)
+        if stage == "decide":
+            request.update(mode=state["mode"], revision=state["revision"], shared_changes=state["shared_changes"])
+        if stage == "develop":
+            request["previous_result"] = state["previous_result"]
+            request["mode"] = state["dispatch"]
 
 
 def resume(out, ask, rounds):
@@ -280,8 +375,10 @@ def resume(out, ask, rounds):
     path = out / "controller/state.json"
     public, deliveries = out / "public", out / "deliveries"
     state = load(path)
-    statuses = {"ready", "running", "blocked", "paused", "error", "round_limit", "completed"}
-    if (rounds < 1 or not isinstance(state, dict) or state.get("stage") not in (*ROLES, "export")
+    adaptive = isinstance(state, dict) and "policy" in state
+    schemas = ADAPTIVE if adaptive else SCHEMAS
+    statuses = {"ready", "running", "blocked", "paused", "error", "round_limit", "budget_limit", "completed"}
+    if (rounds < 1 or not isinstance(state, dict) or state.get("stage") not in (*schemas, "export")
             or type(state.get("round")) is not int or state["round"] < 1
             or type(state.get("attempt", 1)) is not int or state.get("attempt", 1) < 1
             or state.get("status") not in statuses):
@@ -295,6 +392,14 @@ def resume(out, ask, rounds):
         before = load(path)
         n, stage = state["round"], state["stage"]
         save(public / "requirements_registry.json", state["registry"])
+        if adaptive:
+            save(out / "controller/findings.json", state["findings"])
+            budget = state["policy"]["budget_seconds"]
+            if (stage != "export" and budget and state["spent"] >= budget and
+                    not (state.get("pending") and
+                         (out / "controller" / f"reply-{state['pending']}.json").is_file())):
+                save(path, dict(state, status="budget_limit"))
+                return 1
         if n > rounds:
             save(path, dict(state, status="round_limit"))
             return 1
@@ -315,13 +420,10 @@ def resume(out, ask, rounds):
             inbox = root / "inbox"
             request = dict(round=n, objective=objective)
             if stage == "develop":
-                if folder.exists():
-                    folder.rename(out / "controller" / f"{number}-{uuid4().hex}")
-                folder.mkdir()
+                prepare_revision(out, folder, state)
                 (root / "experiments" / number).mkdir(exist_ok=True)
                 request.update(requirements=state["requirements"], regression_requirements=state["regression"],
                                constraints=state["constraints"], previous_result=state["previous_result"])
-                save(folder / "requirements.json", request)
             elif stage in ("triage", "review", "decide"):
                 if stage == "triage":
                     # Preserve the complete interrupted snapshot even on a failed Leader call.
@@ -340,13 +442,20 @@ def resume(out, ask, rounds):
                     delivery.mkdir()
                     shutil.copytree(folder / "project", delivery / "project")
                     shutil.copyfile(folder / "candidate.patch", delivery / "candidate.patch")
-                    request["accepted_findings"] = accepted_findings(deliveries, n)
+                    if adaptive:
+                        shutil.copyfile(folder / "incremental.patch", delivery / "incremental.patch")
+                    else:
+                        request["accepted_findings"] = accepted_findings(deliveries, n)
                 else:
                     shutil.copytree(folder, delivery)
                     request.update(requirements=state["requirements"], constraints=state["constraints"],
                                    regression_requirements=state["regression"])
                 if stage == "decide":
                     request["review"] = load(folder / "review.json")
+            if adaptive:
+                adaptive_request(state, stage, request)
+            if stage == "develop":
+                save(folder / "requirements.json", request)
             save(inbox / "request.json", request)
             # A disk interruption after a validated answer must not repeat the role
             # (in particular, a potentially expensive Developer training turn).
@@ -357,24 +466,66 @@ def resume(out, ask, rounds):
                     raise ValueError("Pending reply does not match the current stage")
                 answer = record["answer"]
             else:
-                answer = ask(stage, root, load(inbox / "request.json"), SCHEMAS[stage])
-            validate(answer, SCHEMAS[stage])
+                answer = metrics.invoke(ask, stage, root, load(inbox / "request.json"), schemas[stage], state, ticket)
+            validate(answer, schemas[stage])
             if not receipt.exists():
                 save(receipt, dict(stage=stage, request=request, answer=answer))
             if stage == "analyze":
+                if adaptive and not answer["requirements"]:
+                    raise ValueError("Adaptive mode requires acceptance criteria")
                 schedule(state, answer)
-                state["stage"] = "develop"
+                state["stage"] = "design" if adaptive and state["policy"]["design_review"] else "develop"
+            elif stage in ("design", "design_review", "plan"):
+                design_dir = out / "designs" / number
+                design_dir.mkdir(exist_ok=True, parents=True)
+                save(design_dir / (stage + ".json"), answer)
+                if stage == "design":
+                    state.update(proposal=answer, stage="design_review")
+                elif stage == "design_review":
+                    state.update(critique=answer, stage="plan")
+                elif answer["strategy"] == "pause":
+                    state.update(status="paused", direction=answer["guidance"])
+                else:
+                    state["policy"]["public_paths"] = sorted(set(
+                        state["policy"]["public_paths"] + answer["public_paths"]))
+                    state.update(stage="develop", design=answer, root_streak={}, failure_streak={}, last_blockers=0)
+                    state.pop("proposal")
+                    state.pop("critique")
             elif stage == "develop":
-                snapshot(root, folder, number, state["base"], answer, ids(state["registry"]))
-                state["previous_result"] = dict(round=n, workspace="workspace/project/", **answer)
+                snapshot(root, folder, number, state["base"], answer, ids(state["registry"]),
+                         state=state if adaptive else None, request=request)
+                previous = dict(round=n, workspace="workspace/project/", **answer)
+                if adaptive:
+                    previous.pop("checks")
+                state["previous_result"] = previous
                 state["stage"] = "triage" if answer["status"] == "blocked" else "review"
             elif stage == "triage":
+                if adaptive and answer["requirements"]:
+                    raise ValueError("Triage must preserve the product requirements")
                 apply_triage(state, answer)
+                if adaptive:
+                    state["direction"] = answer["summary"]
+                    if state["attempt"] > state["policy"]["max_attempts"]:
+                        state.update(round=n + 1, attempt=1, stage="design", dispatch="redesign",
+                                     reasons=["blocked_attempt_limit"])
                 save(folder / "triage.json", answer)
             elif stage == "review":
                 ids(answer["findings"])
-                save(folder / "review.json", answer)
-                state["stage"] = "decide"
+                if adaptive and not convergence.review_complete(state, answer):
+                    save(folder / "incremental-review.json", answer)
+                else:
+                    save(folder / "review.json", answer)
+                    state["stage"] = "decide"
+            elif adaptive:
+                results = load(folder / "evidence" / f"attempt-{state['attempt']:03d}" / "results.json")
+                convergence.decide(state, request["review"], answer, results["checks"])
+                if state["stage"] == "review":
+                    # Even a rejected false positive must not bypass the full release review.
+                    save(folder / "incremental-review.json", request["review"])
+                    save(folder / "incremental-decision.json", answer)
+                else:
+                    save(folder / "decision.json", dict(answer, completed=state["stage"] == "export",
+                                                        outcome=convergence.status(state)))
             else:
                 schedule(state, answer, request["review"]["findings"])
                 save(folder / "decision.json", answer)
@@ -387,6 +538,8 @@ def resume(out, ask, rounds):
                 return 1
         except (Exception, KeyboardInterrupt) as exc:
             # Rejected outputs must be corrected by the role on an explicit resume.
+            if adaptive:
+                before.update(spent=state["spent"], attempt_seconds=state.get("attempt_seconds", 0))
             before.pop("pending", None)
             if isinstance(exc, KeyboardInterrupt) or (isinstance(exc, OSError) and exc.errno in {
                     errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC), errno.EIO, errno.EINTR}):

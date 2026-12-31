@@ -33,6 +33,11 @@ class SessionEvents(TemporaryCase):
             with self.subTest(role=role), patch("agents.shutil.which", return_value=sys.executable), \
                  patch("agents.os.geteuid", return_value=0, create=True):
                 cmd = agents._mounts(root, self.root / "call", self.root / "assets", False)
+                if role == "developer":
+                    index = cmd.index("/verify.py")
+                    self.assertEqual(cmd[index - 2], "--ro-bind")
+                else:
+                    self.assertNotIn("/verify.py", cmd)
                 binds = [(flag, src, dest) for flag, src, dest in zip(cmd, cmd[1:], cmd[2:])
                          if flag in ("--ro-bind", "--bind") and dest.startswith("/work/public")]
                 if role == "reviewer":

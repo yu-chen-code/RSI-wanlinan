@@ -5,6 +5,8 @@ description: RSI 开发角色专用。按任务书开发、自测和返工。训
 
 # Developer
 
+若请求带有 `adaptive=true`，先查看本次阶段指令。设计阶段只提交方案。开发阶段按 `work` 中的开放缺陷、反例和约束修改，使用 `acceptance/plan.json` 和只读的 `python /verify.py` 在当前隔离环境运行验收。复用项目测试，记录实际断言，修复前先重现。最终答复只填状态和简要报告，逐项结果与报告由程序生成。其余关于手工填写 checks 的约定仅用于默认流程。
+
 所有路径相对本角色根目录。每次接单读取 `inbox/request.json`、`public/objective.json`、`public/requirements_registry.json` 和 `public/resources.json`。核对本轮条件、历史回归项、约束和上次结果。若有 `previous_result.triage`，先读 Leader 的裁决和每项下一步，在原工作区内继续本轮任务，执行新增要求，保留原任务和回归项。保留已有代码与脚本，在 `memory/` 记录可复用的经验。只读使用 `inbox/`、`public/` 和分配的资产。勿访问其他角色私有目录、会话、凭据或修改系统权限。
 
 ## 训练性能任务
