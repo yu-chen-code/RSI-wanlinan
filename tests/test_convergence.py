@@ -23,8 +23,14 @@ def finding(key="F", root="order"):
                 suggestion="guard the input", reproducer="run with a different input order")
 
 
+def assessment(scope="target", impact="requirement_gap", severity="P1", blocking=True, evidence="value:1"):
+    return dict(scope=scope, impact=impact, severity=severity, blocking=blocking, evidence=evidence)
+
+
 def decision(key="F", action="fix", merge="-"):
-    return dict(id=key, action=action, reason="fix the guard", requirement_ids=["R"], merge_into=merge)
+    rating = assessment(impact="refuted", severity="none", blocking=False) if action == "reject" else assessment()
+    return dict(id=key, action=action, reason="fix the guard", requirement_ids=["R"], merge_into=merge,
+                assessment=rating)
 
 
 def review(new=True, previous=(), passed=True, shared=False):
@@ -34,7 +40,8 @@ def review(new=True, previous=(), passed=True, shared=False):
 
 def decide(action, new=True, previous=(), passed=True):
     return dict(action=action, summary="next action", decisions=[decision()] if new else [],
-                resolutions=[dict(id=k, verified=passed, reason="tested", test_ids=["unit"]) for k in previous],
+                resolutions=[dict(id=k, verified=passed, reason="tested", test_ids=["unit"], reconsider=None)
+                             for k in previous],
                 acceptance_review=dict(objective_covered=True, summary="checked evidence",
                                        checks=[dict(id="R", passed=action == "complete", evidence="unit.log")]))
 
@@ -47,6 +54,116 @@ def init(**policy):
 
 
 TESTS = {"unit": {"assertions": [{"id": "R", "passed": True}]}}
+
+
+class LeaderDecisions(unittest.TestCase):
+    def test_safe_refusal_of_another_model_does_not_force_support(self):
+        for action, status in [("reject", "rejected"), ("defer", "deferred")]:
+            with self.subTest(action=action):
+                state, report, answer = init(), review(), decide("complete")
+                report["findings"][0].update(issue="Cache miss for a different hidden_size, vocab_size or head count")
+                answer["decisions"][0].update(
+                    action=action, reason="R requires reuse within one model. Revisit for multi-model support.",
+                    assessment=assessment("outside", "hardening", "P3", False, "loader:42 checks shapes before load"))
+                convergence.decide(state, report, flow.validate_reply("decide", answer), TESTS)
+                row, = state["findings"]
+                self.assertEqual((row["severity"], row["blocking"]), ("P1", True))
+                self.assertEqual((row["assessment"]["severity"], convergence.is_blocking(row)), ("P3", False))
+                self.assertEqual((state["stage"], row["status"]), ("export", status))
+                self.assertFalse(convergence.work(state)["findings"])
+
+    def test_silent_gradient_error_overrides_advisory_rating(self):
+        state, report, answer = init(), review(), decide("repair")
+        report["findings"][0].update(severity="P3", blocking=False, issue="Stale graph after TP change")
+        answer["decisions"][0].update(
+            reason="Invalidate the cached graph before the next step",
+            assessment=assessment("variation", "silent_error", "P0", True, "TP=2, recompute on, seq=4096: wrong dW"))
+        convergence.decide(state, report, answer, TESTS)
+        self.assertEqual(state["last_blockers"], 1)
+        history, = convergence.review_request(state)["accepted_findings"]
+        self.assertEqual(history["severity"], "P3")
+        self.assertNotIn("assessment", history)
+        self.assertEqual(convergence.work(state)["findings"][0]["id"], "v1/F")
+
+    def test_nonblocking_ruling_does_not_trigger_a_blocker_plateau(self):
+        state, answer = init(), decide("repair")
+        state["last_blockers"] = 1
+        answer["decisions"][0].update(
+            assessment=assessment("variation", "hardening", "P2", False, "seq=4096 safely recompiles"))
+        convergence.decide(state, review(), answer, TESTS)
+        self.assertEqual((state["last_blockers"], state["stage"]), (0, "develop"))
+        self.assertNotIn("blockers_not_reduced", state["reasons"])
+
+    def test_bad_downgrades_fail_closed(self):
+        for rating in [
+            assessment("outside", "hardening", "P2", False, "-"),
+            assessment("outside", "hardening", "P1", False),
+            assessment("unknown", "hardening", "P2", False),
+            assessment("target", "requirement_gap", "P2", False, "4 layers skipped the required PP boundary"),
+            assessment("target", "requirement_gap", "P1", True, "R requires two model sizes"),
+            assessment("variation", "silent_error", "P2", True),
+            assessment("outside", "silent_error", "P0", True),
+        ]:
+            with self.subTest(rating=rating), self.assertRaises(ValueError):
+                convergence.check_assessment("defer", rating)
+        with self.assertRaises(ValueError):
+            convergence.check_assessment("reject", assessment("variation", "hardening", "P2", False))
+
+    def test_deferred_advice_cannot_replace_a_missing_full_scale_check(self):
+        answer = decide("complete")
+        answer["acceptance_review"]["checks"][0].update(passed=False, evidence="OOM: tested 4 of 32 layers only")
+        answer["decisions"][0].update(action="defer", assessment=assessment("target", "hardening", "P2", False))
+        with self.assertRaisesRegex(ValueError, "Completion requires"):
+            convergence.decide(init(), review(), answer, TESTS)
+
+    def test_merged_silent_error_requires_real_verification(self):
+        state, report, answer = init(), review(), decide("repair")
+        report["findings"].append(finding("G"))
+        answer["decisions"].append(dict(decision("G", "merge", "v1/F"),
+                                        assessment=assessment("variation", "silent_error", "P0")))
+        convergence.decide(state, report, answer, TESTS)
+        self.assertEqual(state["findings"][0]["assessment"]["severity"], "P0")
+        ids = ["v1/F"]
+        retry = decide("complete", False, ids, False)
+        retry["resolutions"][0].update(test_ids=[], reconsider=dict(
+            action="reject", **assessment("outside", "hardening", "P3", False)))
+        with self.assertRaisesRegex(ValueError, "silent training error"):
+            convergence.settle_history(state, review(False, ids, False), retry, TESTS)
+        convergence.settle_history(state, review(False, ids), decide("complete", False, ids), TESTS)
+        self.assertEqual(state["findings"][0]["status"], "verified")
+
+    def test_reconsideration_is_not_a_fix(self):
+        state, ids = init(), ["v1/F"]
+        convergence.decide(state, review(), decide("repair"), TESTS)
+        convergence.set_scope(state, ["value"])
+        response = decide("complete", False, ids)
+        result, = response["resolutions"]
+        result["reconsider"] = dict(action="reject", **assessment("target", "refuted", "none", False,
+                                                                 "loader:73 ignores the stale graph"))
+        for verified, tests in [(True, []), (False, ["unit"])]:
+            result.update(verified=verified, test_ids=tests)
+            with self.assertRaisesRegex(ValueError, "cannot claim"):
+                convergence.settle_history(state, review(False, ids, False), response, TESTS)
+        result.update(test_ids=[])
+        with self.assertRaisesRegex(ValueError, "cannot claim"):
+            convergence.settle_history(state, review(False, ids), response, TESTS)
+        convergence.decide(state, review(False, ids, False), response, TESTS)
+        row, = state["findings"]
+        self.assertEqual((row["status"], row["reconsidered_revision"]), ("rejected", 2))
+        self.assertNotIn("resolved_revision", row)
+        self.assertNotIn("test_ids", row)
+        self.assertEqual(state["mode"], "final")
+
+    def test_only_legacy_receipts_can_omit_assessments(self):
+        stale = decide("repair", previous=["v1/F"])
+        del stale["decisions"][0]["assessment"]
+        del stale["resolutions"][0]["reconsider"]
+        with self.assertRaises(ValueError):
+            flow.validate_reply("decide", stale)
+        self.assertEqual(flow.validate_reply("decide", stale, replay=True), stale)
+        stale["decisions"][0]["action"] = "defer"
+        with self.assertRaisesRegex(ValueError, "without a Leader assessment"):
+            convergence.record(init(), review(), stale)
 
 
 class Decisions(unittest.TestCase):
@@ -299,6 +416,39 @@ class Integration(unittest.TestCase):
     def start(self, **settings):
         return flow.start(self.repo, dict(requirement="modify"), self.out, 1, {}, self.ask,
                           runtime={"policy": settings} if settings else None)
+
+    def test_failed_recheck_can_be_deferred_with_evidence_before_full_review(self):
+        original = self.ask
+
+        def scripted(stage, root, req, schema):
+            if stage == "review":
+                self.assertNotIn("disputed_rechecks", req)
+                if req["mode"] == "incremental":
+                    self.modes.append("incremental")
+                    return review(False, req["recheck_ids"], passed=False)
+                if req["mode"] == "final":
+                    self.assertEqual(req["recheck_ids"], [])
+                    self.assertNotIn("assessment", req["accepted_findings"][0])
+            if stage == "decide" and req["mode"] == "incremental":
+                dispute, = req["disputed_rechecks"]
+                self.assertEqual(dispute["assessment"]["impact"], "requirement_gap")
+                answer = decide("complete", False, [dispute["id"]], False)
+                answer["resolutions"][0].update(
+                    test_ids=[], reason="Another model can safely miss. Revisit when sharing across models.",
+                    reconsider=dict(action="defer", **assessment("outside", "hardening", "P3", False,
+                                                                 "R and value:1 limit reuse to this model")))
+                return answer
+            if stage == "decide" and req["mode"] == "final":
+                return decide("complete", False)
+            return original(stage, root, req, schema)
+
+        self.ask = scripted
+        self.assertEqual(self.start(), 0)
+        self.assertEqual(self.count, 2)
+        self.assertEqual(self.modes, ["full", "incremental", "final"])
+        row, = flow.load(self.out / "final/findings.json")
+        self.assertEqual((row["status"], row["last_recheck"]), ("deferred", "read branch"))
+        self.assertNotIn("resolved_revision", row)
 
     def test_default_flow_local_repair_and_full_release(self):
         with redirect_stdout(io.StringIO()) as console:

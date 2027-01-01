@@ -21,11 +21,13 @@ HERE = Path(__file__).resolve().parent
 SKILLS = HERE / ".agents/skills"
 POLICY = {
     "preflight": "环境预检。只按预检请求执行，不进入正式任务。",
-    "analyze": "固定一组稳定产品需求，sources 一律为空数组。只输出文字需求和验收条件，缺陷与执行步骤单独追踪。",
+    "analyze": "固定产品需求，sources 一律为空数组。只写文字条件，缺陷和步骤单独追踪。"
+               "训练任务在 constraints 写明基准配方、实际会改变的配置、固定的模型结构和显存受限时允许的裁剪。",
     "design": "只设计，不改文件。给出实现方式、公共接口与数据传播路径、不支持范围及可复现实验。"
               "复审时根据 work.triggers 重新评估技术路线，不逐个打补丁。",
     "design_review": "对照原始目标和正式验收条件检视 proposal，找出风险、最小可复现反例、建议的支持范围和影响路径。",
-    "plan": "裁决方案。guidance 指定技术路线、风险、验收和回退策略。public_paths 是相对仓库的共享路径 glob。"
+    "plan": "裁决方案。guidance 指定技术路线、代表性场景、风险、验收和回退策略。"
+            "按原始目标判断反例是否可达，避免为无关组合引入额外实现。public_paths 只列真正共享的接口路径 glob。"
             "不缩减原始目标。仅外部依赖缺失可 pause，其余策略都应给出可立即执行的方案。",
     "develop": """按 work 中的缺陷、复现规格和裁决开发。修复模式聚焦局部，先复现再修复。
 在 acceptance/scripts/ 下编写或复用 Python 脚本，默认 cwd 为 workspace/project。测试结束时输出真实断言结果。
@@ -39,6 +41,7 @@ POLICY = {
 全部通过才可提交 {"status":"passed","report":null}。仅在有必要说明的限制或设计取舍时填写 report。
 真正阻塞用 blocked，report 必须写明阻塞、尝试、证据和下一步。""",
     "triage": "从 development_path 读取当前阻塞说明，按 requirements_path 核对正式条件和已有证据。"
+              "显存不足时按已允许的缩层方案验证，区分小规模结论与目标规模仍需的实测。"
               "裁决阻塞，保留固定产品要求。只用 summary 和 blockers 指明修复方向，constraints 仅列新增约束。"
               "有可执行工作就 continue，仅全部依赖外部资源或信息时 pause。",
     "review": """对照 public/objective.json 和 public/requirements_registry.json 的正式验收条件独立检视。
@@ -50,10 +53,11 @@ incremental 重点检查 incremental.patch、changed_files 和受影响调用链
 每项新发现标注 severity、blocking、origin、稳定的 root_cause（同类缺陷沿用标识）和可执行的最小复现规格。
 静默错误必须阻塞。只读检视验收材料，不运行交付脚本，不索取开发对话、报告、自测结论或原始日志。""",
     "decide": """读取 requirements_path、development_path、results_path 和 review_path 指向的文件。
-对所有产品要求逐项独立核查，含历史回归。检查实际代码、计划断言、当前验收结果、日志和输入控制。
-给每条新意见 decisions 指定 action、关联 requirement_ids、reason（含修复方案），非合并用 merge_into="-"。
-merge 只能指向同根因的开放编号。P0、P1 和阻塞项不可 defer，reject 需给出反证。
-对每条 rechecks 给出 resolutions，verified=true 须引用本次 results.json 中相关 test_ids 和依据。
+按原始目标、实际训练配方和约束核验全部条件及回归。先查断言、对照与日志，按争议定位代码。
+Reviewer 的分级是建议。给每条新意见填 decisions 的 assessment，自主确定范围、影响、最终严重度、阻塞性和证据。
+关联 requirement_ids，reason 说明取舍和下一步。merge 只能指向同根因的开放编号，非合并用 merge_into="-"。
+真实静默错误必须阻塞。仅非阻塞加固可 defer，reject 需反证或安全排除的依据。
+逐条填写 resolutions。verified=true 需独立复核和当前 test_ids。一般 reconsider=null，改判须单列依据，不得记为已修复。
 仍需修改时 action=repair（局部）、revise（完整轮次）或 redesign（设计复审）。在 summary 给出下一步。
 原始目标覆盖、全部条件通过、无未解决阻塞或待修复项才可 complete。增量阶段提出完成申请会先升级为完整终审。""",
 }

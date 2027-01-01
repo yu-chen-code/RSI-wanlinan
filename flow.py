@@ -35,6 +35,16 @@ def choice(*values):
     return dict(type="string", enum=list(values))
 
 
+# The Reviewer reports an observation. Only the Leader assesses its release impact.
+ASSESSMENT = dict(scope=choice("target", "variation", "outside", "unknown"),
+                  impact=choice("silent_error", "requirement_gap", "hardening", "refuted"),
+                  severity=choice("P0", "P1", "P2", "P3", "none"), blocking=BOOL, evidence=STR)
+DECISION = dict(id=STR, action=choice("fix", "reject", "defer", "merge", "restrict", "revert"),
+                reason=STR, requirement_ids=many(STR), merge_into=STR)
+RESOLUTION = dict(id=STR, verified=BOOL, test_ids=many(STR), reason=STR)
+RECONSIDER = dict(obj(action=choice("reject", "defer"), **ASSESSMENT), type=["object", "null"])
+
+
 SCHEMAS = {
     "analyze": obj(requirements=many(REQ), constraints=many(STR)),
     "triage": obj(action=choice("continue", "pause"), summary=STR, blockers=many(BLOCKER), constraints=many(STR)),
@@ -50,18 +60,17 @@ SCHEMAS = {
                   rechecks=many(obj(id=STR, passed=BOOL, evidence=STR))),
     "decide": obj(action=choice("complete", "repair", "revise", "redesign"), summary=STR,
                   acceptance_review=ACCEPTANCE_REVIEW,
-                  decisions=many(obj(id=STR, action=choice("fix", "reject", "defer", "merge", "restrict", "revert"),
-                                     reason=STR, requirement_ids=many(STR), merge_into=STR)),
-                  resolutions=many(obj(id=STR, verified=BOOL, test_ids=many(STR), reason=STR))),
+                  decisions=many(obj(**DECISION, assessment=obj(**ASSESSMENT))),
+                  resolutions=many(obj(**RESOLUTION, reconsider=RECONSIDER))),
 }
 
 
 def validate(value, schema, key="response"):
     kind = schema["type"]
-    if kind == ["string", "null"]:
+    if kind in (["string", "null"], ["object", "null"]):
         if value is None:
             return
-        kind = "string"
+        kind = kind[0]
     if kind == "object" and type(value) is dict and value.keys() == schema["properties"].keys():
         for k, spec in schema["properties"].items():
             validate(value[k], spec, f"{key}.{k}")
@@ -76,11 +85,18 @@ def validate(value, schema, key="response"):
         raise ValueError(f"Invalid {key}, expected {kind}")
 
 
-def validate_reply(stage, answer):
+def validate_reply(stage, answer, *, replay=False):
     # Strict CLI schemas use null for an absent note. Store only meaningful fields.
     if stage == "develop" and isinstance(answer, dict):
         answer = {"report": None, **answer}
-    validate(answer, SCHEMAS[stage])
+    schema = SCHEMAS[stage]
+    if (replay and stage == "decide" and isinstance(answer, dict)
+            and all("assessment" not in row for row in answer.get("decisions", []))
+            and all("reconsider" not in row for row in answer.get("resolutions", []))):
+        # Pre-upgrade receipts were already validated. Never relax the schema for a new turn.
+        schema = obj(**dict(schema["properties"], decisions=many(obj(**DECISION)),
+                            resolutions=many(obj(**RESOLUTION))))
+    validate(answer, schema)
     if stage == "develop" and answer["report"] is None:
         if answer["status"] == "blocked":
             raise ValueError("A blocked submission needs a report with evidence and next steps")
@@ -488,27 +504,32 @@ def resume(out, ask, rounds):
                     references = {key: verification.digest((out if path.startswith("public/") else root) / path)
                                   for key, path in files.items()}
             prepare_request(state, stage, request)
+            receipt = out / "controller" / f"reply-{ticket}.json"
+            record = load(receipt) if receipt.exists() else None
+            if stage == "decide":
+                review = load(root / request["review_path"])
+                disputed = convergence.failed_rechecks(state, review)
+                if disputed and (record is None or "disputed_rechecks" in record["request"]):
+                    request["disputed_rechecks"] = disputed
             if stage == "develop":
                 save(folder / "requirements.json", request)
             save(inbox / "request.json", request)
             # A disk interruption after a validated answer must not repeat the role
             # (in particular, a potentially expensive Developer training turn).
-            receipt = out / "controller" / f"reply-{ticket}.json"
-            if receipt.exists():
+            if record is not None:
                 timer.record["reused_reply"] = True
-                record = load(receipt)
                 if (record["stage"] != stage or record["request"] != request
                         or record.get("references", {}) != references):
                     raise ValueError("Pending reply does not match the current stage")
                 answer = record["answer"]
             else:
                 answer = timer.invoke(ask, root, load(inbox / "request.json"), SCHEMAS[stage], state)
-            answer = validate_reply(stage, answer)
+            answer = validate_reply(stage, answer, replay=record is not None)
             if (stage == "develop" and answer["status"] == "passed"
                     and load(out / "public/resources.json").get("backend") == "ssh"):
                 import remote
                 remote.require_verified(root, request)
-            if not receipt.exists():
+            if record is None:
                 save(receipt, dict(stage=stage, request=request, references=references, answer=answer))
             if stage == "analyze":
                 register_requirements(state, answer)
@@ -545,7 +566,6 @@ def resume(out, ask, rounds):
                     save(folder / "review.json", answer)
                     state["stage"] = "decide"
             elif stage == "decide":
-                review = load(root / request["review_path"])
                 results = load(root / request["results_path"])
                 convergence.decide(state, review, answer, results["checks"])
                 if state["stage"] == "review":

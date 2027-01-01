@@ -36,7 +36,11 @@ def review(*ids):
 
 def decide(*, accepted=(), rejected=(), action="complete"):
     decisions = [dict(id=key, action="fix" if key in accepted else "reject", reason="evaluated",
-                      requirement_ids=["R1"], merge_into="-") for key in [*accepted, *rejected]]
+                      requirement_ids=["R1"], merge_into="-",
+                      assessment=dict(scope="target", impact="requirement_gap" if key in accepted else "refuted",
+                                      severity="P1" if key in accepted else "none", blocking=key in accepted,
+                                      evidence="value:1"))
+                 for key in [*accepted, *rejected]]
     return dict(action=action, summary="Leader decision", decisions=decisions, resolutions=[])
 
 
@@ -138,7 +142,7 @@ class Workflow(unittest.TestCase):
         self.assertTrue(read(root / request["results_path"])["complete"])
         review_data = read(root / request["review_path"])
         answer = self.decide(review_data)
-        answer["resolutions"] = [dict(id=c["id"], verified=True, test_ids=["unit"], reason="checked")
+        answer["resolutions"] = [dict(id=c["id"], verified=True, test_ids=["unit"], reason="checked", reconsider=None)
                                  for c in review_data["rechecks"]]
         registry = read(self.out / request["requirements_path"])
         answer.setdefault("acceptance_review", audit(*(c["id"] for c in registry)))
@@ -343,8 +347,9 @@ class Workflow(unittest.TestCase):
         def rule(report):
             if not report["findings"]:
                 return decide()
-            return dict(decide(accepted=["F1"], rejected=["F2"], action="revise"),
-                        summary="private acceptance detail")
+            answer = decide(accepted=["F1"], rejected=["F2"], action="revise")
+            answer["decisions"][0]["assessment"].update(impact="hardening", severity="P2", blocking=False)
+            return dict(answer, summary="private acceptance detail")
 
         self.inspect, self.decide = inspect, rule
         self.start(rounds=3)

@@ -76,13 +76,79 @@ def review_complete(state, review):
     return True
 
 
+def check_assessment(action, assessment):
+    """A disagreement about scope is not a successful test or a verified repair."""
+    scope, impact = assessment["scope"], assessment["impact"]
+    blocking, severity = assessment["blocking"], assessment["severity"]
+    critical = severity in ("P0", "P1")
+    if not assessment["evidence"].strip() or assessment["evidence"].strip() == "-":
+        raise ValueError("Leader assessment needs concrete evidence")
+    if impact == "refuted":
+        if action != "reject" or blocking or severity != "none" or scope == "unknown":
+            raise ValueError("A refuted finding requires a reasoned rejection")
+        return
+    if severity == "none" or (critical and not blocking):
+        raise ValueError("Leader P0/P1 findings must block release")
+    if impact == "silent_error" and not critical:
+        raise ValueError("Silent training errors require P0 or P1")
+    if (impact == "requirement_gap" or scope == "unknown") and not blocking:
+        raise ValueError("Unresolved requirements and uncertain scope must block release")
+    if action in ("reject", "defer"):
+        if blocking or impact != "hardening" or (action == "reject" and scope != "outside"):
+            raise ValueError("Only nonblocking hardening may be deferred or excluded as out of scope")
+
+
+def is_blocking(item):
+    # Old checkpoints have only the original blocking flag.
+    return item.get("assessment", item)["blocking"]
+
+
+def merge_impact(parent, row):
+    """Preserve the strongest release constraints across triggers of one root cause."""
+    current = parent.get("assessment")
+    extra = row.get("assessment")
+    if not extra:  # Replaying an old decision.
+        parent.get("assessment", parent)["blocking"] |= is_blocking(row)
+        return
+    if not current:
+        parent["assessment"] = dict(extra, blocking=is_blocking(parent) or is_blocking(row))
+        return
+    current["blocking"] |= extra["blocking"]
+    current["severity"] = min(current["severity"], extra["severity"])
+    if extra["impact"] == "silent_error" or (extra["impact"] == "requirement_gap"
+                                             and current["impact"] == "hardening"):
+        current["impact"] = extra["impact"]
+    current["evidence"] += f"\n{row['id']}: {extra['evidence']}"
+
+
+def failed_rechecks(state, review):
+    """Give the Leader context for disputed rechecks, even after a session reset."""
+    failed = {row["id"] for row in review["rechecks"] if not row["passed"]}
+    return [{k: f[k] for k in ("id", "issue", "requirement_ids", "status", "assessment") if k in f}
+            for f in state["findings"] if f["id"] in failed]
+
+
 def settle_history(state, review, answer, tests):
     verifications = index(answer["resolutions"], (row["id"] for row in review["rechecks"]), "resolutions")
     by_id = {f["id"]: f for f in state["findings"]}
     for opinion in review["rechecks"]:
         key = opinion["id"]
         item, decision = by_id[key], verifications[key]
-        if decision["verified"]:
+        reconsider = decision.get("reconsider")
+        if reconsider is not None:
+            if opinion["passed"] or decision["verified"] or decision["test_ids"]:
+                raise ValueError("Reconsideration cannot claim a verified repair")
+            if item.get("assessment", {}).get("impact") == "silent_error":
+                raise ValueError("An accepted silent training error requires independent verification")
+            action = reconsider["action"]
+            assessment = {k: v for k, v in reconsider.items() if k != "action"}
+            check_assessment(action, assessment)
+            item.update(status={"reject": "rejected", "defer": "deferred"}[action],
+                        disposition=action, reason=decision["reason"], assessment=assessment,
+                        reconsidered_revision=state["revision"])
+            item.pop("resolved_revision", None)
+            item.pop("test_ids", None)
+        elif decision["verified"]:
             if not opinion["passed"] or not decision["test_ids"] or not set(decision["test_ids"]) <= tests.keys():
                 raise ValueError("Closing a finding requires independent recheck and current tests")
             mapped = {a["id"] for k in decision["test_ids"] for a in tests[k]["assertions"] if a["passed"]}
@@ -106,17 +172,23 @@ def record(state, review, answer):
         choice = decisions[finding["id"]]
         kind = choice["action"]
         refs = choice["requirement_ids"]
-        critical = finding["blocking"] or finding["severity"] in ("P0", "P1")
-        if (not set(refs) <= known or (not refs and kind != "reject")
-                or (kind == "defer" and critical)):
-            raise ValueError("Invalid requirement mapping or deferred blocker")
+        if not set(refs) <= known or (not refs and kind != "reject"):
+            raise ValueError("Invalid requirement mapping")
         prefix = "incremental/" if state["mode"] == "incremental" and answer["action"] == "complete" else ""
         key = f"v{state['revision']}/{prefix}{finding['id']}"
         if any(f["id"] == key for f in state["findings"]):
             raise ValueError("Duplicate scoped finding")
         row = dict(finding, id=key, requirement_ids=refs, reason=choice["reason"],
-                   disposition=kind, revision=state["revision"], blocking=critical,
+                   disposition=kind, revision=state["revision"],
                    status={"reject": "rejected", "defer": "deferred"}.get(kind, "open"))
+        assessment = choice.get("assessment")
+        if assessment is not None:
+            check_assessment(kind, assessment)
+            row["assessment"] = assessment.copy()
+        else:  # A legacy receipt cannot use the new downgrade authority.
+            row["blocking"] |= row["severity"] in ("P0", "P1")
+            if kind == "defer" and row["blocking"]:
+                raise ValueError("Cannot defer a blocker without a Leader assessment")
         if row["status"] == "open":
             roots.add(row["root_cause"])
             if kind == "merge":
@@ -124,7 +196,7 @@ def record(state, review, answer):
                 if not parent or parent["root_cause"] != row["root_cause"]:
                     raise ValueError("Merge needs an open finding with the same root cause")
                 row.update(status="merged", merged_into=parent["id"])
-                parent["blocking"] |= critical
+                merge_impact(parent, row)
                 parent["requirement_ids"] = sorted(set(parent["requirement_ids"] + refs))
                 parent["reproducer"] += "\n" + row["reproducer"]
         state["findings"].append(row)
@@ -160,7 +232,7 @@ def decide(state, review, answer, tests):
     threshold = state["policy"]["redesign_after"]
     reasons.extend("root:" + name for name, v in sorted(counts.items()) if v >= threshold)
     reasons.extend("requirement:" + k for k, v in failures.items() if v >= threshold + 1)
-    blockers = sum(f["blocking"] for f in pending)
+    blockers = sum(is_blocking(f) for f in pending)
     if blockers and 0 < state.get("last_blockers", 0) <= blockers:
         reasons.append("blockers_not_reduced")
     state["last_blockers"] = blockers
