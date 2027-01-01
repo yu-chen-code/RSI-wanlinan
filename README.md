@@ -129,13 +129,17 @@ rsi --resume "$RUN" --rounds 10
 |状态|下一步|
 |---|---|
 |`ready` / `running`|查看 `controller/logs/`。原进程意外退出后可在同目录恢复。目录锁阻止两个控制器同时写入。|
-|`paused`|阅读 `blockers/round-*/attempt-*/triage.json` 或 `designs/round-*/plan.json`。补齐 Leader 指明的外部条件后显式恢复。|
+|`paused`|先看 `--status` 的 `failure` 和 `next_step`。若是 Leader 暂停，查 `triage.json` 或 `plan.json` 补齐条件。若是额度或上下文耗尽，按下文恢复。|
 |`budget_limit`|用 `--budget-minutes` 增加累计调用预算后恢复。|
 |`round_limit`|提高 `--rounds`，保留原有轮次、会话和记录。|
 |`error`|先查 `controller/state.json`、最近一次 `stderr.log`、`events.jsonl` 和训练作业回执。修复环境后继续。|
 |`completed`|检查 `final/summary.md`、`accepted.patch`、`project/`、`acceptance/`、`evidence/` 和 `review_history/`。再次恢复不会重跑角色。|
 
 **自动重试有明确边界。** 在还没有工具活动、训练请求或答复时，CLI 报告可识别的临时断流、连接失败或部分 429/5xx 响应，控制器默认额外尝试两次。首次等待 5 秒，随后加倍，上限 300 秒。每次调用有独立日志，重试写入 `controller/retries.jsonl`。认证和配额错误、角色超时、无效答复、证据缺失、验收失败或 Leader 暂停不会被当成临时故障自动重试。训练结果继续由 Developer 与 Leader 处理。
+
+**额度耗尽时保留现场。** `failure.kind=quota_exhausted` 时控制器保存当前阶段、轮次、尝试编号、角色、日志编号和服务提供的可识别恢复时间，暂停并返回 1。用 `rsi --status "$RUN" --json` 查明原因。确认额度恢复后执行 `rsi --resume "$RUN"`。例如第三轮审查中断会重进本次审查，已完成的开发与验收不再执行。若在开发内部中断，需先核对已有工作区、远程作业与证据，再继续未完成的操作。恢复不会自动接续某一条 shell 命令。
+
+上下文耗尽（`context_limit`）时只清除出错角色的 CLI 会话引用，保留其私有工作区、记忆、其他角色会话和已完成阶段。显式恢复时由该角色开新会话继续。服务给出的时间按原文提示，不推断时区，不轮询额度。旧版仅记录 CLI 退出码的任务，`--status` 会尝试按对应私有日志补充原因，原状态文件保持不变。
 
 **恢复使用同一个运行目录。** `controller/runtime.json` 记录生效的模型、后端、资产位置和预算。正常恢复无需再提供模型配置文件、任务文件或目标仓库。禁止中途改换角色模型、后端、资产目录或设备顺序。旧版运行没有这份配置时，须重新传入原后端、资产参数和足够的总轮数。原始资产内容应保持一致。
 

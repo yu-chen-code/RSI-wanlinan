@@ -61,10 +61,10 @@ def set_scope(state, files):
     state["changed_files"] = files
     state["revision"] += 1
     patterns = state["policy"]["public_paths"]
-    widened = sorted(f for f in files if any(fnmatchcase(f, p) for p in patterns))
-    state["shared_changes"] = widened
-    targeted = state["dispatch"] == "repair" and not widened
-    state["mode"] = "incremental" if targeted else "full"
+    # A path glob tells the Leader where to look. A change inside a shared
+    # module need not affect its callers. Review the actual delta first.
+    state["shared_changes"] = sorted(f for f in files if any(fnmatchcase(f, p) for p in patterns))
+    state["mode"] = "incremental" if state["dispatch"] == "repair" else "full"
 
 
 def review_complete(state, review):
@@ -236,7 +236,7 @@ def decide(state, review, answer, tests):
     if blockers and 0 < state.get("last_blockers", 0) <= blockers:
         reasons.append("blockers_not_reduced")
     state["last_blockers"] = blockers
-    if state["shared_changes"] or review["scope_changed"]:
+    if review["scope_changed"]:
         reasons.append("shared_impact")
     if not audit["objective_covered"]:
         reasons.append("objective_gap")

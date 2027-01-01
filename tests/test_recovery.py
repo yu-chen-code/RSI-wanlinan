@@ -76,13 +76,17 @@ class Transport(unittest.TestCase):
                 if failure:
                     if failure == "duplicate":
                         events *= 2
-                    if failure == "tool":
+                    if failure in ("tool", "quota"):
                         events.append(dict(type="item.started"))
                     if failure == "job":
                         (call / "channel/submitted.json").write_text("{}")
                     if failure == "answer":
                         (call / "answer.json").write_text("{}")
                     message = "HTTP 403 unauthorized" if failure == "auth" else "HTTP 503"
+                    if failure == "quota":
+                        message = "You’ve hit your usage limit. Try again at Jan 6th, 2027 9:38 AM."
+                    if failure == "context":
+                        message = "context_length_exceeded"
                     events.append(dict(type="turn.failed", error=dict(message=message)))
                 else:
                     (call / "answer.json").write_text('{"report":"ok"}')
@@ -111,6 +115,44 @@ class Transport(unittest.TestCase):
             self.simulate(*(["network"] * 3))
         self.assertEqual(len(self.attempts), 3)
 
+    def test_quota_after_tool_is_classified_without_retry_or_losing_session(self):
+        with self.assertRaises(recovery.RoleFailure) as failed:
+            self.simulate("quota")
+        self.assertEqual(failed.exception.kind, "quota_exhausted")
+        self.assertEqual(failed.exception.retry_hint, "Jan 6th, 2027 9:38 AM")
+        self.assertEqual(len(self.attempts), 1)
+        self.assertEqual(flow.load(self.run / "controller/sessions.json"), {"leader": self.session})
+
+    def test_context_limit_drops_only_the_affected_session(self):
+        sessions = self.run / "controller/sessions.json"
+        sessions.parent.mkdir()
+        other = str(uuid4())
+        flow.save(sessions, dict(reviewer=other, leader=self.session))
+        with self.assertRaises(recovery.RoleFailure) as failed:
+            self.simulate("context")
+        self.assertEqual(failed.exception.kind, "context_limit")
+        self.assertEqual(flow.load(sessions), {"reviewer": other})
+        self.assertEqual(len(self.attempts), 1)
+
+    def test_legacy_failure_uses_only_the_matching_local_terminal_event(self):
+        log = self.run / "controller/logs/003-review-a190484625"
+        log.mkdir(parents=True)
+        flow.save(log / "request.json", dict(round=3, attempt=1))
+        state = dict(round=3, attempt=1, stage="review", status="error", error=f"CLI exit 1. See {log}")
+        events = log / "events.jsonl"
+        output = dict(type="item.completed", item=dict(type="command_execution",
+                                                       aggregated_output="quota exceeded"))
+        events.write_text(json.dumps(output))
+        self.assertEqual(recovery.checkpoint_failure(self.run, state)["kind"], "cli")
+        for message, category in [("HTTP 429", "rate_limit"), ("HTTP 403", "auth"),
+                                  ("HTTP 429 quota exceeded", "quota_exhausted"),
+                                  ("invalid model", "configuration"), ("disk quota exceeded", "io")]:
+            error = dict(type="turn.failed", error=dict(message=message))
+            events.write_text(json.dumps(output) + "\n" + json.dumps(error))
+            self.assertEqual(recovery.checkpoint_failure(self.run, state)["kind"], category)
+        self.assertIsNone(recovery.checkpoint_failure(self.run, dict(state, attempt=2)))
+        self.assertIsNone(recovery.checkpoint_failure(self.run, dict(state, status="completed")))
+
     def test_ambiguous_session_stops(self):
         with self.assertRaisesRegex(ValueError, "ambiguous"):
             self.simulate("duplicate")
@@ -123,6 +165,12 @@ class Transport(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     self.simulate(event)
                 self.assertEqual(len(self.attempts), 1)
+
+    def test_non_cli_failures_keep_diagnostic_category(self):
+        record = dict(role="developer", stage="develop", round=3, attempt=2)
+        for exc, expected in [(KeyboardInterrupt(), "interrupted"), (TimeoutError(), "timeout"),
+                              (ValueError(), "validation"), (OSError(), "io"), (RuntimeError(), "controller")]:
+            self.assertEqual(recovery.failure_details(exc, record), dict(record, kind=expected))
 
     def test_stderr_fallback_checks_the_last_error_only(self):
         log = self.run

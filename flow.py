@@ -427,6 +427,8 @@ def prepare_request(state, stage, request):
 
 
 def resume(out, ask, rounds):
+    import recovery
+
     out = Path(out).resolve()
     path = out / "controller/state.json"
     public, deliveries = out / "public", out / "deliveries"
@@ -467,8 +469,9 @@ def resume(out, ask, rounds):
             raise ValueError("Invalid pending role call")
         timer.record["ticket"] = ticket
         try:
-            save(path, dict(state, status="running", pending=ticket))
             state.pop("error", None)
+            state.pop("failure", None)
+            save(path, dict(state, status="running", pending=ticket))
             state["status"] = "ready"
             if stage == "export":
                 _publish(out, folder, load(folder / "decision.json")["summary"])
@@ -580,6 +583,8 @@ def resume(out, ask, rounds):
                 timer.record["status"] = "paused"
                 return 1
         except (Exception, KeyboardInterrupt) as exc:
+            failure = recovery.failure_details(exc, timer.record)
+            timer.record["error_kind"] = failure["kind"]
             timer.record["status"] = "interrupted" if isinstance(exc, KeyboardInterrupt) else "error"
             # Rejected outputs must be corrected by the role on an explicit resume.
             before.update(spent=state["spent"], attempt_seconds=state.get("attempt_seconds", 0))
@@ -587,7 +592,14 @@ def resume(out, ask, rounds):
             if isinstance(exc, KeyboardInterrupt) or (isinstance(exc, OSError) and exc.errno in {
                     errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC), errno.EIO, errno.EINTR}):
                 before["pending"] = ticket
-            save(path, dict(before, status="error", error=str(exc) or type(exc).__name__))
+            before.update(failure=failure, error=str(exc) or type(exc).__name__)
+            if failure["kind"] in ("quota_exhausted", "context_limit"):
+                # A CLI turn may already have used tools. Only an explicit resume
+                # re-enters the failed stage, with no new round or failed finding.
+                timer.record["status"] = "paused"
+                save(path, dict(before, status="paused"))
+                return 1
+            save(path, dict(before, status="error"))
             raise
         finally:
             timer.finish()

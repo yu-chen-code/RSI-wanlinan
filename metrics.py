@@ -14,7 +14,7 @@ def usage(path):
 
 
 def parse(stream):
-    counts = dict(commands=0, edits=0, tools=0)
+    counts = dict(commands=0, edits=0, tools=0, command_output_chars=0, max_command_chars=0)
     tokens = {}
     for line in stream:
         try:
@@ -24,12 +24,19 @@ def parse(stream):
         if not isinstance(event, dict):
             continue
         if event.get("type") == "item.completed":
+            item = event.get("item")
+            if not isinstance(item, dict):
+                continue
             field = {"command_execution": "commands", "file_change": "edits",
-                     "tool_call": "tools"}.get(event.get("item", {}).get("type"))
+                     "tool_call": "tools"}.get(item.get("type"))
             if field:
                 counts[field] += 1
-        if event.get("type") == "turn.completed":
-            tokens = {k: v for k, v in (event.get("usage") or {}).items()
+            if field == "commands" and isinstance(item.get("aggregated_output"), str):
+                size = len(item["aggregated_output"])
+                counts["command_output_chars"] += size
+                counts["max_command_chars"] = max(counts["max_command_chars"], size)
+        if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
+            tokens = {k: v for k, v in event["usage"].items()
                       if k.endswith("_tokens") and type(v) is int}
     return dict(counts, session_cumulative_tokens=tokens)
 
@@ -51,6 +58,19 @@ def events(path, offset=0):
                     continue
                 if isinstance(event, dict):
                     yield event
+
+
+def rotate_session(path, role, request):
+    """Only rotate between attempts. Raw output volume is a proxy, not a token count."""
+    total, last = 0, None
+    for row in events(path):
+        if row.get("role") != role:
+            continue
+        if row.get("session_started"):
+            total = 0
+        total += row.get("command_output_chars", 0)
+        last = row.get("round"), row.get("attempt")
+    return total >= 128_000 and last != (request.get("round"), request.get("attempt"))
 
 
 def valid_seconds(value):
@@ -147,8 +167,11 @@ def summary(path):
             continue
         row = roles.setdefault(role, dict(calls=0, seconds=0, commands=0, edits=0, tools=0))
         row["calls"] += 1
-        for key in ("seconds", "commands", "edits", "tools"):
-            row[key] += event.get(key, 0)
+        for key in ("seconds", "commands", "edits", "tools", "prompt_chars", "command_output_chars"):
+            row[key] = row.get(key, 0) + event.get(key, 0)
+        row["max_command_chars"] = max(row.get("max_command_chars", 0), event.get("max_command_chars", 0))
+        if event.get("session_started"):
+            row.pop("latest_session_tokens", None)
         if event.get("session_cumulative_tokens"):
             row["latest_session_tokens"] = event["session_cumulative_tokens"]
     return roles
@@ -181,7 +204,9 @@ def timing(path):
         attempts = rounds.setdefault(n, {})
         steps = attempts.setdefault(a, [])
         detail = {k: row[k] for k in ("stage", "mode", "status", "role", "started_at", "reused_reply",
-                                      "prepare_seconds", "handoff_seconds", "verification", "logs") if k in row}
+                                      "prepare_seconds", "handoff_seconds", "verification", "logs", "error_kind",
+                                      "prompt_chars", "command_output_chars", "max_command_chars",
+                                      "session_started", "context_reset") if k in row}
         steps.append(dict(detail, seconds=elapsed, call_seconds=row.get("seconds", 0)))
 
     def total(items):

@@ -13,6 +13,7 @@ from unittest.mock import patch
 import convergence
 import flow
 import metrics
+import recovery
 import rsi
 import verification
 
@@ -200,9 +201,9 @@ class Decisions(unittest.TestCase):
         with self.assertRaises(ValueError):
             convergence.decide(init(), review(False), missing, TESTS)
 
-    def test_merge_preserves_reproducer_and_shared_change_escalates(self):
+    def test_merge_preserves_reproducer_and_confirmed_scope_change_escalates(self):
         state = init(public_paths=["value"])
-        r = review()
+        r = review(shared=True)
         r["findings"].append(dict(finding("G"), reproducer="other trigger"))
         a = decide("repair")
         a["decisions"].append(decision("G", "merge", "v1/F"))
@@ -289,6 +290,8 @@ class Decisions(unittest.TestCase):
             stats = metrics.summary(log)["developer"]
             self.assertEqual(stats["calls"], 2)
             self.assertEqual(stats["commands"], 2)
+            self.assertEqual(stats["command_output_chars"], len("PRIVATE") * 2)
+            self.assertEqual(stats["max_command_chars"], len("PRIVATE"))
             self.assertEqual(stats["latest_session_tokens"]["input_tokens"], 140)
 
     def test_timing_excludes_pause_gaps_and_nested_parallel_checks(self):
@@ -523,11 +526,27 @@ class Integration(unittest.TestCase):
         self.assertFalse((self.out / "final").exists())
 
     def test_returning_to_design_review_drops_the_old_candidate(self):
+        original = self.ask
+
+        def expanded(stage, root, request, schema):
+            response = original(stage, root, request, schema)
+            if stage == "review" and self.count == 1:
+                response["scope_changed"] = True
+            return response
+
+        self.ask = expanded
         self.assertEqual(self.start(public_paths=["value"]), 1)
         self.assertEqual(flow.load(self.state)["stage"], "design")
         self.assertTrue((self.out / "agents/reviewer/inbox/delivery/acceptance").is_dir())
         self.assertEqual(flow.resume(self.out, self.ask, 2), 0)
         self.assertIn("design_review", self.calls)
+
+    def test_shared_path_alone_allows_incremental_repair_then_final_review(self):
+        self.assertEqual(self.start(public_paths=["*"]), 0)
+        self.assertEqual(self.modes, ["full", "incremental", "final"])
+        self.assertEqual(self.count, 2)
+        self.assertNotIn("design", self.calls)
+        self.assertEqual(flow.load(self.state)["shared_changes"], ["value"])
 
     def test_triage_keeps_existing_requirements(self):
         original = self.ask
@@ -551,6 +570,70 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.start(max_attempts=2), 1)
         self.assertEqual(len(flow.load(self.state)["registry"]), 1)
         self.assertTrue((self.out / "blockers/round-001/attempt-001/triage.json").is_file())
+
+    def test_quota_during_development_retains_uncommitted_work_and_attempt(self):
+        original = self.ask
+        seen = []
+
+        def interrupted(stage, root, req, schema):
+            if stage == "develop":
+                path = root / "workspace/project/value"
+                seen.append(req)
+                if len(seen) == 1:
+                    path.write_text("partially implemented")
+                    raise recovery.RoleFailure("CLI exit 1", "quota_exhausted")
+                if len(seen) == 2:
+                    self.assertEqual(path.read_text(), "partially implemented")
+                    self.assertEqual(req, seen[0])
+            return original(stage, root, req, schema)
+
+        self.ask = interrupted
+        self.assertEqual(self.start(), 1)
+        paused = flow.load(self.state)
+        self.assertEqual((paused["status"], paused["stage"], paused["revision"]), ("paused", "develop", 0))
+        self.assertEqual(paused["findings"], [])
+        self.assertEqual(flow.resume(self.out, self.ask, 1), 0)
+        self.assertEqual(self.calls.count("analyze"), 1)
+        self.assertEqual([row["attempt"] for row in seen], [1, 1, 2])
+
+    def test_quota_resume_continues_same_incremental_review_without_replaying_development(self):
+        original = self.ask
+        seen = []
+
+        def interrupted(stage, root, req, schema):
+            if stage == "review" and req["mode"] == "incremental":
+                seen.append(req)
+                if len(seen) == 1:
+                    raise recovery.RoleFailure("CLI exit 1", "quota_exhausted", "Jan 6th, 2027 9:38 AM")
+            return original(stage, root, req, schema)
+
+        self.ask = interrupted
+        self.assertEqual(self.start(), 1)
+        paused = flow.load(self.state)
+        self.assertEqual((paused["status"], paused["stage"], paused["mode"]), ("paused", "review", "incremental"))
+        self.assertEqual((paused["round"], paused["attempt"], paused["revision"]), (1, 2, 2))
+        self.assertEqual(paused["findings"][0]["status"], "open")
+        self.assertFalse((self.out / "final").exists())
+        with redirect_stdout(io.StringIO()) as buf:
+            rsi.status(self.out, True)
+        fields = json.loads(buf.getvalue())
+        self.assertEqual(fields["failure"]["kind"], "quota_exhausted")
+        self.assertEqual(fields["failure"]["role"], "reviewer")
+        self.assertIn("--resume", fields["next_step"])
+        self.assertEqual(flow.load(self.state), paused)
+        self.assertEqual(flow.resume(self.out, self.ask, 1), 0)
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(self.count, 2)
+        done = flow.load(self.state)
+        self.assertNotIn("failure", done)
+        self.assertNotIn("error", done)
+        self.assertEqual(done["revision"], 2)
+        self.assertEqual(done["findings"][0]["status"], "verified")
+        trace = metrics.timing(self.out / "final/metrics.jsonl")["rounds"][0]["attempts"][1]["stages"]
+        self.assertEqual(trace[1]["status"], "paused")
+        self.assertEqual(trace[1]["error_kind"], "quota_exhausted")
+        self.assertEqual(trace[2]["mode"], "incremental")
+        self.assertEqual(trace[3]["mode"], "final")
 
     def test_reviewed_revision_survives_interrupted_repair(self):
         original = self.ask

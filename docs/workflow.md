@@ -15,7 +15,7 @@
 | `review` · Reviewer | 原始目标、正式验收条件、基线、候选项目、补丁、验收计划、脚本、配置与历史问题 | 独立检视实现、项目测试和验收方法，报告触发条件、位置、依据、影响和建议。零意见也交回 Leader |
 | `decide` · Leader | 原始目标、正式条件与审查文件的路径、当前代码及原始验收证据 | 独立检视验收，逐条裁决代码意见，决定局部修复、完整返工、方案复审或交付 |
 
-首次分析固定产品要求。开发后执行 `review → decide`。局部修复在本轮增加 `attempt`，保留原候选，Reviewer 可重点检视增量。增量复核通过后还要在同一候选上进行完整终审。每次返工都复验产品要求。重复根因、未减少的阻塞和共享接口变化等风险会触发方案复审。
+首次分析固定产品要求。开发后执行 `review → decide`。局部修复在本轮增加 `attempt`，保留原候选，优先审查增量。共享路径命中项在 `shared_changes` 中提示 Leader，具体影响依据调用关系和行为判断。返工时若 Reviewer 标记 `scope_changed`，则以 `shared_impact` 进入方案复审。增量通过仍须对同一候选独立完整终审。每次返工都复验产品要求。
 
 Developer 的 `work` 包含开放缺陷、验收缺口、设计指引及复审原因。`attempt` 是本轮尝试编号。`round` 和 `objective` 给出轮次与固定目标，`requirements` 是本轮需求，`regression_requirements` 列出历史回归编号，`constraints` 为累计约束。`previous_result` 首次调用为 `null`，后续包含上次状态、工作区位置及按需提供的说明，阻塞裁决后还包含 `previous_result.triage`。完整需求可查 `public/requirements_registry.json`。被拒绝的意见保留在裁决记录里，Developer 不接收原始检视报告。
 

@@ -17,7 +17,7 @@ import flow
 import convergence
 import metrics
 import remote_config
-from recovery import migrate_leader
+from recovery import checkpoint_failure, migrate_leader, recovery_hint
 import settings
 
 
@@ -101,9 +101,9 @@ def arguments():
     parser.add_argument("--redesign-after", type=int, help="consecutive revisions with the same defect class")
     parser.add_argument("--fix-timeout", type=int, help="escalate local repairs after this many active seconds")
     parser.add_argument("--design-review", action="store_true", help="review a design before implementation")
-    parser.add_argument("--public-path", action="append", dest="public_paths", help="shared path glob, repeatable")
+    parser.add_argument("--public-path", action="append", dest="public_paths", help="shared path hint, repeatable")
     parser.add_argument("--budget-minutes", type=int, help="cumulative role budget checked between calls")
-    parser.add_argument("--reset-every", type=int, help="start fresh sessions every N rounds (default: never)")
+    parser.add_argument("--reset-every", type=int, help="fixed session interval in rounds instead of volume-based rotation")
     parser.add_argument("--timeout", type=int, help="timeout in seconds per role invocation (default: 7200)")
     parser.add_argument("--retries", type=int, help="temporary transport retries, 0-5 (default: 2)")
     parser.add_argument("--retry-delay", type=int, help="initial backoff in seconds, 1-300 (default: 5)")
@@ -181,6 +181,14 @@ def status(out, as_json):
         fields["next_step"] = state.get("direction", "")
     if state.get("error"):
         fields["error"] = state["error"]
+    failure = checkpoint_failure(out, state)
+    if failure:
+        fields["failure"] = {"role": flow.ROLES.get(state["stage"], "controller"), **failure}
+        fields["next_step"] = recovery_hint(failure).replace("--resume RUN", f'--resume "{out}"')
+    if state["status"] == "budget_limit":
+        fields["next_step"] = "用 --budget-minutes 增加本地调用预算后恢复。"
+    elif state["status"] == "round_limit":
+        fields["next_step"] = f"用 --rounds {state['round']} 或更大的轮数上限恢复。"
     path = out / "controller/metrics.jsonl"
     if as_json:
         fields["timing"] = metrics.timing(path) if path.is_file() else None
@@ -206,7 +214,10 @@ def run_task(out, operation, *args, **kwargs):
         code = operation(*args, **kwargs)
     finally:
         print_timing(out)
-    print(flow.load(out / "controller/state.json")["status"])
+    state = flow.load(out / "controller/state.json")
+    print(state["status"])
+    if state.get("failure"):
+        print(recovery_hint(state["failure"]).replace("--resume RUN", f'--resume "{out}"'), file=sys.stderr)
     return code
 
 

@@ -9,6 +9,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import agents
+import metrics
 
 LINUX = sys.platform.startswith("linux")
 if LINUX:
@@ -104,12 +105,51 @@ class SessionEvents(TemporaryCase):
                     self.assertEqual("name: independent-code-review" in prompt, role == "reviewer")
                     self.assertIn((root / "AGENTS.md").read_text(encoding="utf-8"), prompt)
                     cmd = process.call_args.args[0]
+                    self.assertEqual("tool_output_token_limit=4096" in cmd,
+                                     role != "reviewer" and stage != "preflight")
                     self.assertEqual(cmd[cmd.index("--model") + 1], "gpt-6.3-astra")
                     self.assertEqual(cmd[cmd.index("-c") + 1], 'model_reasoning_effort="ultra"')
                     if i:
                         self.assertEqual(cmd[-3:], ["resume", session, "-"])
                     else:
                         self.assertNotIn("resume", cmd)
+
+    def test_large_output_rotates_only_at_the_next_attempt_and_keeps_full_inbox(self):
+        role = "developer"
+        root = self.root / "agents" / role
+        (root / "outbox").mkdir(parents=True)
+        (root / "inbox").mkdir()
+        private = self.root / "controller"
+        ask = agents.Codex(timeout=10)
+        payload = "A-LARGE-TASK-" * 2000
+        with patch("agents._mounts", side_effect=lambda *_: ["codex"]) as mounts, \
+             patch("agents.subprocess.Popen") as proc:
+            proc.return_value.returncode = 0
+
+            def respond(*args, **kwargs):
+                call = mounts.call_args.args[1]
+                (call / "answer.json").write_text("{}")
+                cmd = proc.call_args.args[0]
+                session = cmd[cmd.index("resume") + 1] if "resume" in cmd else str(uuid4())
+                out = proc.call_args.kwargs["stdout"]
+                out.write((json.dumps(dict(type="thread.started", thread_id=session)) + "\n").encode())
+                item = dict(type="command_execution", aggregated_output="x" * 70000)
+                out.write((json.dumps(dict(type="item.completed", item=item)) + "\n").encode())
+
+            proc.return_value.communicate.side_effect = respond
+            for n, attempt, resume, rotate in [(1, 1, False, False), (1, 1, True, False),
+                                                (1, 1, True, False), (1, 2, False, True), (2, 1, True, False)]:
+                request = dict(round=n, attempt=attempt, objective=payload, work={"reason": payload})
+                (root / "inbox/request.json").write_text(json.dumps(request))
+                ask("develop", root, request, {})
+                self.assertEqual("resume" in proc.call_args.args[0], resume)
+                self.assertEqual(ask.last_usage.get("context_reset") == "output_volume", rotate)
+                prompt = proc.return_value.communicate.call_args.args[0].decode()
+                self.assertNotIn(payload, prompt)
+                self.assertEqual(ask.last_usage["prompt_chars"], len(prompt))
+                self.assertEqual(ask.last_usage["command_output_chars"], 70000)
+                self.assertEqual(json.loads((root / "inbox/request.json").read_text()), request)
+                metrics.log(private, dict(role=role, round=n, attempt=attempt, **ask.last_usage))
 
     def test_only_thread_started_identifies_session(self):
         path = self.root / "events.jsonl"
